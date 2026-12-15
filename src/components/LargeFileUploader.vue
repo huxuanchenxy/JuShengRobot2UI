@@ -37,6 +37,150 @@ const CHUNK_MB = Math.max(5, Number(appConfig.uploadChunkSizeMb) || 64)
 // 超过 100MiB 才走分片；小文件单次 PUT 更省请求开销
 const MULTIPART_THRESHOLD = 100 * 1024 * 1024
 
+/**
+ * Uppy 6 完整中文文案。
+ * 覆盖 Dashboard 与 Core 的用户可见字符串；复数键用 { 0: 单数, 1: 复数 }。
+ * 注意占位符必须用 Uppy 6 的 %{browseFiles}（旧版 %{browse} 会被忽略导致仍显示英文）。
+ */
+const UPLOCALE = {
+  strings: {
+    // ---- Dashboard：拖拽/按钮/文件操作 ----
+    dropPasteFiles: '拖拽文件到这里，或 %{browseFiles}',
+    dropPasteFolders: '拖拽文件夹到这里，或 %{browseFolders}',
+    dropPasteBoth: '拖拽文件到这里，%{browseFiles} 或 %{browseFolders}',
+    dropPasteImportFiles: '拖拽文件到这里，%{browseFiles} 或导入自：',
+    dropHint: '把文件放到这里',
+    browse: '选择文件',
+    browseFiles: '选择文件',
+    browseFolders: '选择文件夹',
+    addMoreFiles: '添加更多文件',
+    addingMoreFiles: '正在添加更多文件',
+    addMore: '继续添加',
+    myDevice: '本地设备',
+    importFiles: '从以下位置导入文件：',
+    importFrom: '从 %{name} 导入',
+    back: '返回',
+    removeFile: '移除文件',
+    removeFileWithFilename: '移除文件 %{file}',
+    editFile: '编辑文件',
+    editFileWithFilename: '编辑文件 %{file}',
+    editImage: '编辑图片',
+    editing: '正在编辑 %{file}',
+    finishEditingFile: '完成编辑',
+    saveChanges: '保存修改',
+    save: '保存',
+    cancel: '取消',
+    error: '错误',
+    closeModal: '关闭窗口',
+    dashboardWindowTitle: 'Uppy 上传窗口（按 Esc 关闭）',
+    dashboardTitle: 'Uppy 上传',
+    copyLinkToClipboardSuccess: '链接已复制到剪贴板',
+    copyLinkToClipboardFallback: '复制下方链接',
+    copyLink: '复制链接',
+    poweredBy: '由 %{uppy} 提供技术支持',
+    takePictureBtn: '拍照',
+    recordVideoBtn: '录制视频',
+    sessionRestored: '会话已恢复',
+    reSelect: '重新选择',
+    recoveredAllFiles: '已恢复全部文件，现在可以继续上传。',
+    recoveredXFiles: {
+      0: '有 1 个文件未能完整恢复，请重新选择并继续上传。',
+      1: '有 %{smart_count} 个文件未能完整恢复，请重新选择并继续上传。',
+    },
+    missingRequiredMetaFields: {
+      0: '缺少必填字段：%{fields}。',
+      1: '缺少必填字段：%{fields}。',
+    },
+
+    // ---- 进度 / 状态栏 ----
+    uploading: '上传中',
+    complete: '上传完成',
+    uploadComplete: '上传完成',
+    uploadFailed: '上传失败',
+    uploadPaused: '上传已暂停',
+    paused: '已暂停',
+    retry: '重试',
+    retryUpload: '重试上传',
+    pause: '暂停',
+    pauseUpload: '暂停上传',
+    pauseUploadWithFilename: '暂停上传 %{file}',
+    pauseAllUploads: '暂停全部上传',
+    resume: '继续',
+    resumeUpload: '继续上传',
+    resumeUploadWithFilename: '继续上传 %{file}',
+    resumeAllUploads: '继续全部上传',
+    cancelUpload: '取消上传',
+    cancelUploadWithFilename: '取消上传 %{file}',
+    cancelAllUploads: '取消全部上传',
+    done: '完成',
+    upload: '上传',
+    uploadingXFiles: {
+      0: '正在上传 %{smart_count} 个文件',
+      1: '正在上传 %{smart_count} 个文件',
+    },
+    processingXFiles: {
+      0: '正在处理 %{smart_count} 个文件',
+      1: '正在处理 %{smart_count} 个文件',
+    },
+    xFilesSelected: {
+      0: '已选择 %{smart_count} 个文件',
+      1: '已选择 %{smart_count} 个文件',
+    },
+    uploadXFiles: {
+      0: '上传 %{smart_count} 个文件',
+      1: '上传 %{smart_count} 个文件',
+    },
+    uploadXNewFiles: {
+      0: '上传新增的 %{smart_count} 个文件',
+      1: '上传新增的 %{smart_count} 个文件',
+    },
+    xMoreFilesAdded: {
+      0: '新增了 %{smart_count} 个文件',
+      1: '新增了 %{smart_count} 个文件',
+    },
+    filesUploadedOfTotal: {
+      0: '已上传 %{complete} / %{smart_count} 个文件',
+      1: '已上传 %{complete} / %{smart_count} 个文件',
+    },
+    dataUploadedOfTotal: '%{complete} / %{total}',
+    dataUploadedOfUnknown: '%{complete} / 未知',
+    xTimeLeft: '剩余 %{time}',
+    showErrorDetails: '查看错误详情',
+
+    // ---- Core：限制与错误提示 ----
+    youCanOnlyUploadX: {
+      0: '最多只能上传 %{smart_count} 个文件',
+      1: '最多只能上传 %{smart_count} 个文件',
+    },
+    youHaveToAtLeastSelectX: {
+      0: '至少选择 %{smart_count} 个文件',
+      1: '至少选择 %{smart_count} 个文件',
+    },
+    exceedsSize: '%{file} 超过最大允许大小 %{size}',
+    aggregateExceedsSize: '所选文件共 %{size}，超过最大允许的 %{sizeAllowed}',
+    inferiorSize: '该文件小于允许的大小 %{size}',
+    youCanOnlyUploadFileTypes: '只能上传以下类型：%{types}',
+    noMoreFilesAllowed: '无法继续添加文件',
+    noDuplicates: '无法添加重复文件“%{fileName}”，该文件已存在',
+    addBulkFilesFailed: {
+      0: '因内部错误未能添加 %{smart_count} 个文件',
+      1: '因内部错误未能添加 %{smart_count} 个文件',
+    },
+    failedToAddFiles: '添加文件失败',
+    failedToUpload: '上传 %{file} 失败',
+    actionFailed: '操作失败',
+    networkError: '似乎出现网络错误，端点可能被网络运营商或防火墙拦截。',
+    noInternetConnection: '无网络连接',
+    connectedToInternet: '已连接网络',
+    missingRequiredMetaField: '缺少必填字段',
+    missingRequiredMetaFieldOnFile: '%{fileName} 缺少必填字段',
+    loading: '加载中…',
+    addedNumFiles: '已添加 %{numFiles} 个文件',
+    unnamed: '未命名',
+    pleaseWait: '请稍候',
+  },
+}
+
 const prefixInput = ref(DEFAULT_PREFIX)
 const dashboardHost = ref(null)
 const lastResult = ref('')
@@ -200,6 +344,7 @@ onMounted(() => {
     // 由用户点击 Dashboard 的「开始上传」触发；不设 maxFileSize，支持 2G+ 文件
     autoProceed: false,
     allowMultipleUploadBatches: true,
+    locale: UPLOCALE,
   })
 
   uppy.use(Dashboard, {
@@ -208,20 +353,6 @@ onMounted(() => {
     hideProgressDetails: false,
     proudlyDisplayPoweredByUppy: false,
     note: '支持 2G+ 大文件：自动分片、并发上传、进度显示、暂停/续传',
-    locale: {
-      strings: {
-        dropPasteFiles: '拖拽文件到这里，或 %{browse}',
-        browse: '选择文件',
-        uploadFiles: '开始上传',
-        pauseUpload: '暂停',
-        resumeUpload: '继续',
-        cancelUpload: '取消',
-        removeFile: '移除',
-        complete: '上传完成',
-        uploading: '上传中',
-        uploadFailed: '上传失败',
-      },
-    },
   })
 
   // 文件加入时就确定 object key 并写入 meta：上传成功后用它显示路径，
@@ -313,12 +444,12 @@ onBeforeUnmount(() => {
       <el-form-item label="MinIO 对象目录前缀">
         <el-input v-model="prefixInput" placeholder="如 uploads（留空表示桶根目录）" clearable />
       </el-form-item>
-      <el-form-item :label="`分片大小（appconfig 配置 ${CHUNK_MB} MiB）`">
+      <!-- <el-form-item :label="`分片大小（appconfig 配置 ${CHUNK_MB} MiB）`">
         <el-input :model-value="`${CHUNK_MB} MiB / 片`" disabled />
       </el-form-item>
       <el-form-item label="临时分片">
         <el-button size="small" :loading="loadingOrphans" @click="loadOrphans">检查临时分片</el-button>
-      </el-form-item>
+      </el-form-item> -->
     </el-form>
 
     <el-alert
