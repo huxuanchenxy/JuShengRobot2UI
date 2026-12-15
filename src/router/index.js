@@ -17,7 +17,7 @@ const routes = [{
     path: '/upload',
     name: 'upload',
     component: () =>
-        import('../views/Upload1.vue')
+        import('../views/Upload.vue')
 },
 {
     path: '/collect',
