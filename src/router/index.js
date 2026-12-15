@@ -14,10 +14,16 @@ const routes = [{
         import('../views/About.vue')
 },
 {
-    path: '/upload1',
-    name: 'upload1',
+    path: '/upload',
+    name: 'upload',
     component: () =>
         import('../views/Upload1.vue')
+},
+{
+    path: '/collect',
+    name: 'collect',
+    component: () =>
+        import('../views/configs/Collect.vue')
 }
 ]
 const router = createRouter({
