@@ -194,6 +194,22 @@ const errorMsg = ref('')
 let uppy = null
 
 /* ---- 业务接口：查重 / 生成下载链接 / 入库（均走 <baseUrl>/other）---- */
+// 按当前部门加载所属项目下拉框：GET /other/getprojectsbydept?ownerDepartment=xxx
+// 返回 [{xiangmuliebiaoId, c_xiangmumingcheng}, ...]
+async function fetchProjectsByDept() {
+  const query = `?ownerDepartment=${encodeURIComponent(props.ownerDepartment ?? '')}`
+  const res = await fetch(`${UPLOAD_API}/getprojectsbydept${query}`, {
+    method: 'GET',
+    headers: { 'content-type': 'application/json' },
+  })
+  if (!(res.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error('项目接口未返回 JSON，请确认后端已重启')
+  }
+  const data = await res.json()
+  if (data?.code !== 0) throw new Error(data?.message || '加载所属项目失败')
+  return data.data || []
+}
+
 // 查重：同部门 + 同名 + 未删除 => code=-1001；否则 code=0
 async function checkFileName(name) {
   const res = await fetch(`${UPLOAD_API}/checkfilename`, {
@@ -244,11 +260,32 @@ async function insertDataList(payload) {
   return data
 }
 
+// 所属项目：必须先选项目才能选择文件上传，入库时写入 c_suoshuxiangmu(项目ID)
+const projects = ref([])
+const selectedProjectId = ref('')
+const loadingProjects = ref(false)
+
+async function loadProjects() {
+  loadingProjects.value = true
+  try {
+    projects.value = await fetchProjectsByDept()
+    console.log('[getprojectsbydept] 所属项目:', projects.value)
+  } catch (e) {
+    errorMsg.value = `加载所属项目失败：${e?.message || e}`
+    console.error('[getprojectsbydept] 失败:', e?.message || e)
+  } finally {
+    loadingProjects.value = false
+  }
+}
+
 // 查重状态：有重复文件时禁用“开始上传”按钮；插入结果列表用于回显下载链接
 const duplicateIds = ref([]) // 命中查重的 file.id 列表
 const uploadBlocked = ref(false)
 const datalistRecords = ref([])
 const saving = ref(false)
+
+// 是否已选所属项目（上传前置条件）
+const projectReady = () => Boolean(selectedProjectId.value)
 
 function refreshBlocked() {
   uploadBlocked.value = duplicateIds.value.length > 0
@@ -402,6 +439,9 @@ async function abortOrphans(items) {
 }
 
 onMounted(() => {
+  // 加载当前部门所属项目下拉框（与 Uppy 初始化互不依赖）
+  void loadProjects()
+
   if (!dashboardHost.value) return
 
   uppy = new Uppy({
@@ -411,8 +451,12 @@ onMounted(() => {
     allowMultipleUploadBatches: false,
     restrictions: { maxNumberOfFiles: 1 },
     locale: UPLOCALE,
-    // 硬兜底：上传启动前拦截，只要还有重复文件就返回 false 阻止本批上传
+    // 硬兜底：上传启动前拦截
     onBeforeUpload: () => {
+      if (!projectReady()) {
+        ElMessage.error('请先选择所属项目后再上传')
+        return false
+      }
       if (uploadBlocked.value) {
         ElMessage.error('请先移除同名重复文件后再上传')
         return false
@@ -523,6 +567,7 @@ onMounted(() => {
         c_wenjianquanlujing: fullPath,
         c_fileLocationMinio: [{ name, url }],
         ownerDepartment: props.ownerDepartment,
+        c_suoshuxiangmu: selectedProjectId.value,
         createdBy: props.ownerUser || props.loginName || undefined,
         c_wenjiandaxiao: file?.size ? Number((file.size / 1024 / 1024).toFixed(2)) : undefined,
       })
@@ -557,6 +602,26 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="large-uploader">
+    <div class="project-bar">
+      <span class="project-label">所属项目 <span class="required">*</span></span>
+      <el-select
+        v-model="selectedProjectId"
+        placeholder="请先选择所属项目"
+        :loading="loadingProjects"
+        clearable
+        filterable
+        style="width: 320px"
+      >
+        <el-option
+          v-for="p in projects"
+          :key="p.xiangmuliebiaoId"
+          :label="p.c_xiangmumingcheng"
+          :value="p.xiangmuliebiaoId"
+        />
+      </el-select>
+      <span v-if="!projectReady()" class="project-hint">选择项目后即可选择文件上传</span>
+    </div>
+
     <el-alert
       v-if="errorMsg"
       :title="errorMsg"
@@ -621,7 +686,12 @@ onBeforeUnmount(() => {
       </el-table>
     </div>
 
-    <div ref="dashboardHost" class="uppy-host" :class="{ 'upload-blocked': uploadBlocked }"></div>
+    <div class="uppy-wrap" :class="{ 'project-not-ready': !projectReady() }">
+      <div ref="dashboardHost" class="uppy-host" :class="{ 'upload-blocked': uploadBlocked }"></div>
+      <div v-if="!projectReady()" class="uppy-mask">
+        <span>请先选择所属项目，再选择文件上传</span>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -663,8 +733,56 @@ onBeforeUnmount(() => {
   color: var(--el-color-primary);
 }
 
+.project-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.project-label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.required {
+  color: var(--el-color-danger);
+}
+
+.project-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.uppy-wrap {
+  position: relative;
+}
+
 .uppy-host {
   min-height: 320px;
+}
+
+/* 未选所属项目：彻底隐藏底层 Uppy 上传区（DOM 保留供挂载、高度占位不变，
+   仅视觉不可见，且天然不接收鼠标事件），避免隐约透出“拖拽文件到这里”等内容 */
+.uppy-wrap.project-not-ready .uppy-host {
+  visibility: hidden;
+}
+
+/* 提示层：不透明背景盖住上传区，仅显示引导文字 */
+.uppy-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--el-bg-color, #fff);
+  color: var(--el-text-color-secondary);
+  font-size: 14px;
+  cursor: not-allowed;
 }
 
 /* 查重命中重复文件：置灰并禁用 Uppy 的“上传”按钮，禁止提交 */
