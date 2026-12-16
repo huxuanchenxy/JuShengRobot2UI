@@ -1,7 +1,6 @@
 <script setup>
 /** 大文件上传页：把上传组件嵌入平台布局，桶名与分片配置来自 public/appconfig.js */
 import LargeFileUploader from '@/components/LargeFileUploader.vue'
-
 const appConfig = typeof staticConfig !== 'undefined' ? staticConfig : {}
 const bucket = appConfig.minioBucket || '（未配置）'
 const chunkMb = appConfig.uploadChunkSizeMb || '64'
