@@ -24,6 +24,14 @@ import AwsS3 from '@uppy/aws-s3'
 import '@uppy/core/css/style.min.css'
 import '@uppy/dashboard/css/style.min.css'
 
+// 由父组件（Upload.vue）通过 useSysInfo 获取的当前用户/部门信息
+const props = defineProps({
+  ownerDepartment: { type: [String, Number], default: '' }, // 查重/入库的部门ID（depId）
+  ownerUser: { type: [String, Number], default: '' }, // 上传人 userId
+  userName: { type: String, default: '' },
+  loginName: { type: String, default: '' },
+})
+
 // 配置统一来自 public/appconfig.js（index.html 同步加载的全局 staticConfig）
 const appConfig = typeof staticConfig !== 'undefined' ? staticConfig : {}
 // 后端基址统一复用 appconfig.js 的 baseUrl，拼到所有上传请求前
@@ -187,6 +195,67 @@ const lastResult = ref('')
 const errorMsg = ref('')
 let uppy = null
 
+/* ---- 业务接口：查重 / 生成下载链接 / 入库（均走 <baseUrl>/other）---- */
+// 查重：同部门 + 同名 + 未删除 => code=-1001；否则 code=0
+async function checkFileName(name) {
+  const res = await fetch(`${UPLOAD_API}/checkfilename`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ownerDepartment: props.ownerDepartment,
+      c_wenjianmingcheng: name,
+    }),
+  })
+  if (!(res.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error('查重服务未返回 JSON，请确认后端已重启')
+  }
+  const data = await res.json()
+  // 后端正常业务码：0=不重复、-1001=重复；仅 code=1 才是接口异常
+  // 注意 -1001 时后端也会带 message，不能用 message 判异常
+  if (data?.code === 1) throw new Error(data.message || '查重接口异常')
+  return data
+}
+
+// 复用 presign 生成 GET 下载链接（后端 presign_url 支持 method=GET）
+async function makeDownloadUrl(key) {
+  const res = await fetch(`${UPLOAD_API}/presign`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ method: 'GET', key }),
+  })
+  if (!(res.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error('签名服务未返回 JSON，请确认后端已重启')
+  }
+  const data = await res.json()
+  if (data?.code !== 0 || !data?.data?.url) throw new Error(data?.message || '生成下载链接失败')
+  return data.data.url
+}
+
+// 上传成功并拿到下载链接后，写入 t_datalist
+async function insertDataList(payload) {
+  const res = await fetch(`${UPLOAD_API}/insertdatalist`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!(res.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error('入库服务未返回 JSON，请确认后端已重启')
+  }
+  const data = await res.json()
+  if (data?.code !== 0) throw new Error(data?.message || '插入数据失败')
+  return data
+}
+
+// 查重状态：有重复文件时禁用“开始上传”按钮；插入结果列表用于回显下载链接
+const duplicateIds = ref([]) // 命中查重的 file.id 列表
+const uploadBlocked = ref(false)
+const datalistRecords = ref([])
+const saving = ref(false)
+
+function refreshBlocked() {
+  uploadBlocked.value = duplicateIds.value.length > 0
+}
+
 const orphans = ref([])
 const loadingOrphans = ref(false)
 const aborting = ref(false)
@@ -345,6 +414,14 @@ onMounted(() => {
     autoProceed: false,
     allowMultipleUploadBatches: true,
     locale: UPLOCALE,
+    // 硬兜底：上传启动前拦截，只要还有重复文件就返回 false 阻止本批上传
+    onBeforeUpload: () => {
+      if (uploadBlocked.value) {
+        ElMessage.error('请先移除同名重复文件后再上传')
+        return false
+      }
+      return true
+    },
   })
 
   uppy.use(Dashboard, {
@@ -355,10 +432,24 @@ onMounted(() => {
     note: '支持 2G+ 大文件：自动分片、并发上传、进度显示、暂停/续传',
   })
 
-  // 文件加入时就确定 object key 并写入 meta：上传成功后用它显示路径，
-  // 不依赖 Uppy 回调里的 response.body.key（那里可能只是原始文件名）
-  uppy.on('file-added', (file) => {
+  // 文件加入时：确定 object key 并写入 meta，然后调用查重接口。
+  // 同部门同名（未删除）=> code=-1001：提示 + 标记该文件 + 禁用上传按钮。
+  uppy.on('file-added', async (file) => {
     uppy?.setFileMeta(file.id, { objectKey: makeObjectKey(file) })
+
+    try {
+      const res = await checkFileName(file.name)
+      if (res?.code === -1001) {
+        ElMessage.error(`同一部门已存在同名文件「${file.name}」，请勿重复上传`)
+        if (!duplicateIds.value.includes(file.id)) {
+          duplicateIds.value = [...duplicateIds.value, file.id]
+          refreshBlocked()
+        }
+      }
+    } catch (e) {
+      // 查重接口异常时保守处理：不阻断上传，仅 console 输出，避免后端抖动导致无法上传
+      console.error('[checkfilename] 查重失败:', e?.message || e)
+    }
   })
 
   uppy.use(AwsS3, {
@@ -403,6 +494,11 @@ onMounted(() => {
   // 点 × 时 Uppy 内置的 abort() 已会发 AbortMultipartUpload 清理 MinIO 临时分片，
   // 这里只做 sendBeacon 兜底（不排队、不误报超时），并延迟刷新列表让它落地。
   uppy.on('file-removed', (file) => {
+    // 被移除的若是重复文件，检查是否还剩余重复项，没有则恢复上传按钮
+    if (file?.id && duplicateIds.value.includes(file.id)) {
+      duplicateIds.value = duplicateIds.value.filter((id) => id !== file.id)
+      refreshBlocked()
+    }
     const key = file?.meta?.objectKey || ''
     if (!key) return
     beaconCleanup(key)
@@ -410,13 +506,35 @@ onMounted(() => {
     setTimeout(() => void loadOrphans(), 800)
   })
 
-  uppy.on('upload-success', (file) => {
+  uppy.on('upload-success', async (file) => {
     // 用 file-added 时记录的完整 key（含目录前缀与时间戳），而非 Uppy 回调里的原始文件名
     const key = file?.meta?.objectKey || file?.name || ''
+    const name = file?.name || key.split('/').pop() || ''
     lastResult.value = `${uploadBucket ? `${uploadBucket}/` : ''}${key}`
     errorMsg.value = ''
     // CompleteMultipart 已成功，Remove 会话登记，避免下次进页面误清理
     forgetSessionByKey(key)
+
+    // 上传成功 -> 生成下载链接 -> 写入 t_datalist
+    saving.value = true
+    try {
+      const url = await makeDownloadUrl(key)
+      await insertDataList({
+        c_wenjianmingcheng: name,
+        c_wenjianquanlujing: key,
+        c_fileLocationMinio: [{ name, url }],
+        ownerDepartment: props.ownerDepartment,
+        createdBy: props.ownerUser || props.loginName || undefined,
+        c_wenjiandaxiao: file?.size ? Number((file.size / 1024 / 1024).toFixed(2)) : undefined,
+      })
+      datalistRecords.value = [...datalistRecords.value, { name, url }]
+      console.log('[insertdatalist] 写入成功:', name, url)
+    } catch (e) {
+      errorMsg.value = `上传成功，但生成链接/入库失败：${e?.message || e}`
+      console.error('[insertdatalist] 失败:', e?.message || e)
+    } finally {
+      saving.value = false
+    }
   })
   uppy.on('upload-error', (file) => {
     // 上传失败：Uppy 会保留 uploadId 供重试，这里不清除；若用户放弃并刷新，由 onMounted 清理
@@ -461,6 +579,14 @@ onBeforeUnmount(() => {
       class="result-alert"
     />
     <el-alert
+      v-if="uploadBlocked"
+      title="列表中存在同一部门已存在的同名文件，请移除后再上传"
+      type="error"
+      show-icon
+      :closable="false"
+      class="result-alert"
+    />
+    <el-alert
       v-if="lastResult"
       :title="`上传成功：${lastResult}`"
       type="success"
@@ -468,6 +594,21 @@ onBeforeUnmount(() => {
       :closable="false"
       class="result-alert"
     />
+
+    <div v-if="datalistRecords.length" class="record-section">
+      <div class="orphan-head">
+        <span class="orphan-title">已入库文件（{{ datalistRecords.length }}）</span>
+        <span v-if="saving" class="saving-tip">正在写入…</span>
+      </div>
+      <el-table :data="datalistRecords" size="small" border stripe>
+        <el-table-column prop="name" label="文件名" min-width="220" show-overflow-tooltip />
+        <el-table-column label="下载链接" min-width="320">
+          <template #default="{ row }">
+            <el-link :href="row.url" target="_blank" type="primary">{{ row.url }}</el-link>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
 
     <div v-if="orphans.length" class="orphan-section">
       <div class="orphan-head">
@@ -493,7 +634,7 @@ onBeforeUnmount(() => {
       </el-table>
     </div>
 
-    <div ref="dashboardHost" class="uppy-host"></div>
+    <div ref="dashboardHost" class="uppy-host" :class="{ 'upload-blocked': uploadBlocked }"></div>
   </div>
 </template>
 
@@ -540,7 +681,26 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
+.record-section {
+  margin: 12px 0 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.saving-tip {
+  font-size: 12px;
+  color: var(--el-color-primary);
+}
+
 .uppy-host {
   min-height: 320px;
+}
+
+/* 查重命中重复文件：置灰并禁用 Uppy 的“上传”按钮，禁止提交 */
+.uppy-host.upload-blocked :deep(.uppy-StatusBar-actionBtn--upload),
+.uppy-host.upload-blocked :deep(.uppy-Dashboard-upload) {
+  opacity: 0.5;
+  pointer-events: none;
+  cursor: not-allowed;
 }
 </style>
