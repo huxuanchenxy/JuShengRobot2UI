@@ -39,7 +39,6 @@ const UPLOAD_ORIGIN = (appConfig.baseUrl || '').replace(/\/$/, '')
 const UPLOAD_API = `${UPLOAD_ORIGIN}${(appConfig.uploadApi || '/other').replace(/\/$/, '')}`
 // 上传落地桶名：从后端预签名 URL 解析，前端零配置（桶名以 [UPLOAD_MINIO] 为唯一来源）
 let uploadBucket = ''
-const DEFAULT_PREFIX = appConfig.uploadPrefix || 'uploads'
 // S3/MinIO 要求单分片 >= 5MiB、最多 10000 片；2G 文件按 64MiB 约 32 片
 const CHUNK_MB = Math.max(5, Number(appConfig.uploadChunkSizeMb) || 64)
 // 超过 100MiB 才走分片；小文件单次 PUT 更省请求开销
@@ -189,7 +188,6 @@ const UPLOCALE = {
   },
 }
 
-const prefixInput = ref(DEFAULT_PREFIX)
 const dashboardHost = ref(null)
 const lastResult = ref('')
 const errorMsg = ref('')
@@ -332,21 +330,18 @@ async function cleanupLeftoverSessions() {
   }
 }
 
-/** 生成对象 key：<前缀>/<时间戳>-<文件名>；文件名只取末段，避免把本地目录带进 MinIO */
+/** 生成对象 key：<部门id>/<原始文件名>；桶名由后端 presign 决定，最终落在 桶/部门id/文件名 */
 function makeObjectKey(file) {
-  const prefix = prefixInput.value.trim().replace(/^\/+|\/+$/g, '')
   const name = file.name.replace(/\\/g, '/').split('/').pop() || file.name
-  const leaf = `${Date.now()}-${name}`
-  return prefix ? `${prefix}/${leaf}` : leaf
+  const dep = String(props.ownerDepartment ?? '').trim()
+  return dep ? `${dep}/${name}` : name
 }
 
-/** 列出当前前缀下未完成的分片上传（ListObjectsV2 看不到，必须走 ListMultipartUploads） */
+/** 列出未完成的分片上传（ListObjectsV2 看不到，必须走 ListMultipartUploads） */
 async function loadOrphans() {
   loadingOrphans.value = true
   try {
-    const prefix = prefixInput.value.trim().replace(/^\/+|\/+$/g, '')
-    const query = prefix ? `?prefix=${encodeURIComponent(prefix)}/` : ''
-    const res = await fetch(`${UPLOAD_API}/incomplete${query}`)
+    const res = await fetch(`${UPLOAD_API}/incomplete`)
     if (!res.ok) {
       const detail = await res.text()
       throw new Error(`查询失败（HTTP ${res.status}）：${detail.slice(0, 200)}`)
@@ -412,7 +407,9 @@ onMounted(() => {
   uppy = new Uppy({
     // 由用户点击 Dashboard 的「开始上传」触发；不设 maxFileSize，支持 2G+ 文件
     autoProceed: false,
-    allowMultipleUploadBatches: true,
+    // 限定同时只能有 1 个文件：再选会替换掉旧文件；上传后也不可再追加第二批
+    allowMultipleUploadBatches: false,
+    restrictions: { maxNumberOfFiles: 1 },
     locale: UPLOCALE,
     // 硬兜底：上传启动前拦截，只要还有重复文件就返回 false 阻止本批上传
     onBeforeUpload: () => {
@@ -429,7 +426,7 @@ onMounted(() => {
     inline: true,
     hideProgressDetails: false,
     proudlyDisplayPoweredByUppy: false,
-    note: '支持 2G+ 大文件：自动分片、并发上传、进度显示、暂停/续传',
+    note: '单次仅上传 1 个文件，支持 2G+ 大文件：自动分片、进度显示、暂停/续传',
   })
 
   // 文件加入时：确定 object key 并写入 meta，然后调用查重接口。
@@ -507,10 +504,12 @@ onMounted(() => {
   })
 
   uppy.on('upload-success', async (file) => {
-    // 用 file-added 时记录的完整 key（含目录前缀与时间戳），而非 Uppy 回调里的原始文件名
+    // 用 file-added 时记录的 key（<部门id>/<文件名>），而非 Uppy 回调里的原始文件名
     const key = file?.meta?.objectKey || file?.name || ''
     const name = file?.name || key.split('/').pop() || ''
-    lastResult.value = `${uploadBucket ? `${uploadBucket}/` : ''}${key}`
+    // 完整落地路径：桶/部门id/原始文件名
+    const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${key}`
+    lastResult.value = fullPath
     errorMsg.value = ''
     // CompleteMultipart 已成功，Remove 会话登记，避免下次进页面误清理
     forgetSessionByKey(key)
@@ -521,7 +520,7 @@ onMounted(() => {
       const url = await makeDownloadUrl(key)
       await insertDataList({
         c_wenjianmingcheng: name,
-        c_wenjianquanlujing: key,
+        c_wenjianquanlujing: fullPath,
         c_fileLocationMinio: [{ name, url }],
         ownerDepartment: props.ownerDepartment,
         createdBy: props.ownerUser || props.loginName || undefined,
@@ -558,18 +557,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="large-uploader">
-    <el-form label-position="top" size="small" class="config-bar">
-      <el-form-item label="MinIO 对象目录前缀">
-        <el-input v-model="prefixInput" placeholder="如 uploads（留空表示桶根目录）" clearable />
-      </el-form-item>
-      <!-- <el-form-item :label="`分片大小（appconfig 配置 ${CHUNK_MB} MiB）`">
-        <el-input :model-value="`${CHUNK_MB} MiB / 片`" disabled />
-      </el-form-item>
-      <el-form-item label="临时分片">
-        <el-button size="small" :loading="loadingOrphans" @click="loadOrphans">检查临时分片</el-button>
-      </el-form-item> -->
-    </el-form>
-
     <el-alert
       v-if="errorMsg"
       :title="errorMsg"
@@ -641,22 +628,6 @@ onBeforeUnmount(() => {
 <style scoped>
 .large-uploader {
   width: 100%;
-}
-
-.config-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  align-items: flex-start;
-  margin-bottom: 4px;
-}
-
-.config-bar :deep(.el-form-item) {
-  margin-bottom: 8px;
-}
-
-.config-bar :deep(.el-input) {
-  min-width: 260px;
 }
 
 .result-alert {
