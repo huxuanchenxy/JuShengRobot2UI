@@ -245,7 +245,14 @@ async function makeDownloadUrl(key) {
   return data.data.url
 }
 
-// 上传成功并拿到下载链接后，写入 t_datalist
+/* ---- 三段式记录生命周期：预插入 -> 成功更新 / 失败(取消)逻辑删除 ----
+ * 1) 点上传时 POST /insertdatalist 先建记录（部门+文件名+项目），拿到 datalistId；
+ * 2) 上传成功后 POST /updatedatalist 补齐下载链接、路径、大小等剩余字段；
+ * 3) 用户取消/上传失败 POST /deletedatalist 逻辑删除(isDeleted=1)；
+ * 4) 关浏览器/刷新不处理：预插入记录即为有效记录。
+ * update/delete 按 部门+项目+文件名 三元组定位，故预插入必须用同一组值。
+ */
+// 预插入：返回 data.data（含 datalistId）
 async function insertDataList(payload) {
   const res = await fetch(`${UPLOAD_API}/insertdatalist`, {
     method: 'POST',
@@ -257,7 +264,37 @@ async function insertDataList(payload) {
   }
   const data = await res.json()
   if (data?.code !== 0) throw new Error(data?.message || '插入数据失败')
-  return data
+  return data?.data || {}
+}
+
+// 上传成功后补齐剩余字段（只更新后端白名单列）
+async function updateDataList(payload) {
+  const res = await fetch(`${UPLOAD_API}/updatedatalist`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!(res.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error('更新服务未返回 JSON，请确认后端已重启')
+  }
+  const data = await res.json()
+  if (data?.code !== 0) throw new Error(data?.message || '更新数据失败')
+  return data?.data || {}
+}
+
+// 上传失败/用户取消：逻辑删除预插入的记录
+async function deleteDataList(payload) {
+  const res = await fetch(`${UPLOAD_API}/deletedatalist`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!(res.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error('删除服务未返回 JSON，请确认后端已重启')
+  }
+  const data = await res.json()
+  if (data?.code !== 0) throw new Error(data?.message || '删除数据失败')
+  return data?.data || {}
 }
 
 // 所属项目：必须先选项目才能选择文件上传，入库时写入 c_suoshuxiangmu(项目ID)
@@ -278,9 +315,11 @@ async function loadProjects() {
   }
 }
 
-// 查重状态：有重复文件时禁用“开始上传”按钮；插入结果列表用于回显下载链接
+// 查重状态：文件一加入就禁用上传，查重通过（不重复）才解禁；有重复文件持续禁用
 const duplicateIds = ref([]) // 命中查重的 file.id 列表
-const uploadBlocked = ref(false)
+const checking = ref(false) // 正在查重中（结果未返回）
+const uploadBlocked = ref(false) // 上传按钮最终禁用状态 = 查重中 || 有重复文件
+let checkingFileId = null // 当前查重对应的 file.id（单文件替换时避免旧结果误解禁新文件）
 const datalistRecords = ref([])
 const saving = ref(false)
 
@@ -288,7 +327,82 @@ const saving = ref(false)
 const projectReady = () => Boolean(selectedProjectId.value)
 
 function refreshBlocked() {
-  uploadBlocked.value = duplicateIds.value.length > 0
+  uploadBlocked.value = checking.value || duplicateIds.value.length > 0
+}
+
+/* ---- 预插入记录的生命周期状态（单文件，用一条即可）---- */
+let pendingInsert = null // 预插入 Promise，upload 事件发起，upload-success 时 await
+let pendingKey = '' // 预插入记录的三元组标识（部门/项目/文件名），供 update/delete 定位
+let recordFinalized = false // 本次记录是否已定稿（update 或 delete 过），防止重复删除
+let isClosing = false // 组件销毁/关浏览器标志：此时 cancel-all 不删记录（算有效记录）
+
+/**
+ * 上传开始时预插入记录（只填部门/项目名/文件名）。
+ * onBeforeUpload 同步无法 await，故放到 upload 事件里发起，并把 Promise 存起来，
+ * 让后续 upload-success 能 await 到插入完成（取到 datalistId）后再更新。
+ * 注：file.name 即用户所选原始文件名；"项目名"按后端契约写入 c_suoshuxiangmu。
+ */
+function beginRecord(file) {
+  const name = file?.name || ''
+  if (!name) return Promise.resolve(null)
+  pendingKey = {
+    ownerDepartment: props.ownerDepartment,
+    c_suoshuxiangmu: selectedProjectId.value,
+    c_wenjianmingcheng: name,
+  }
+  recordFinalized = false
+  pendingInsert = insertDataList({
+    ...pendingKey,
+    createdBy: props.ownerUser || props.loginName || undefined,
+    c_dangqianzhuangtai: 1,
+    // 预插入阶段不写假数据：路径留空、下载链接留空、大小 0，
+    // 上传成功后由 updatedatalist 补真实值（避免上传过程中示例数据造成混乱）
+    c_wenjianquanlujing: '',
+    c_fileLocationMinio: '',
+    c_wenjiandaxiao: 0,
+  })
+    .then((data) => {
+      console.log('[insertdatalist] 预插入成功 datalistId:', data?.datalistId, pendingKey)
+      return data
+    })
+    .catch((e) => {
+      // 预插入失败不阻断上传，但记录日志；后续 update/delete 会因无记录而 affected=0
+      console.error('[insertdatalist] 预插入失败:', e?.message || e)
+      errorMsg.value = `预插入记录失败：${e?.message || e}`
+      return null
+    })
+  return pendingInsert
+}
+
+/**
+ * 上传结束后定稿记录：成功 -> updatedatalist 补齐字段；失败/取消 -> deletedatalist 逻辑删除。
+ * 关浏览器/组件销毁（isClosing）时不处理，让预插入记录保留为有效记录。
+ */
+async function finalizeRecord(success, extraFields = {}) {
+  if (!pendingKey || recordFinalized) return
+  if (isClosing) {
+    console.log('[record] 页面关闭/组件销毁，保留预插入记录为有效记录')
+    return
+  }
+  recordFinalized = true // 先占位，防 cancel-all 与 upload-error 重复触发
+  const key = { ...pendingKey }
+  try {
+    // 等预插入落地，确保 update/delete 时记录已存在
+    await pendingInsert
+    if (success) {
+      const res = await updateDataList({ ...key, ...extraFields })
+      console.log('[updatedatalist] 补齐成功 affected:', res?.affected, key)
+    } else {
+      const res = await deleteDataList(key)
+      console.log('[deletedatalist] 失败/取消已逻辑删除 affected:', res?.affected, key)
+    }
+  } catch (e) {
+    console.error(`[record] ${success ? '更新' : '删除'}记录失败:`, e?.message || e)
+    if (success) errorMsg.value = `上传成功，但更新记录失败：${e?.message || e}`
+  } finally {
+    pendingKey = ''
+    pendingInsert = null
+  }
 }
 
 const orphans = ref([])
@@ -343,6 +457,8 @@ function beaconCleanup(onlyKey) {
 
 /** pagehide 监听器：无参包装，避免把 Event 当成 onlyKey 传进去 */
 function onPageHide() {
+  // 关浏览器/刷新：预插入记录保留为有效记录，不触发逻辑删除
+  isClosing = true
   beaconCleanup()
 }
 
@@ -358,7 +474,7 @@ async function cleanupLeftoverSessions() {
     })
     if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
       const data = await res.json()
-      if (data.succeeded && data.succeeded > 0) ElMessage.info(`已自动清理 ${data.succeeded} 个未完成的临时上传`)
+      if (data.succeeded && data.succeeded > 0) console.log('[cleanupLeftoverSessions] 已自动清理未完成临时上传:', data.succeeded)
     }
   } catch {
     /* 静默：服务端生命周期规则是最后兜底 */
@@ -457,7 +573,11 @@ onMounted(() => {
         ElMessage.error('请先选择所属项目后再上传')
         return false
       }
-      if (uploadBlocked.value) {
+      if (checking.value) {
+        ElMessage.warning('文件校验中，请稍候')
+        return false
+      }
+      if (duplicateIds.value.length) {
         ElMessage.error('请先移除同名重复文件后再上传')
         return false
       }
@@ -474,9 +594,15 @@ onMounted(() => {
   })
 
   // 文件加入时：确定 object key 并写入 meta，然后调用查重接口。
-  // 同部门同名（未删除）=> code=-1001：提示 + 标记该文件 + 禁用上传按钮。
+  // 文件一加入就禁用上传按钮（checking），查重通过（不重复）才解禁；
+  // 同部门同名（未删除）=> code=-1001：提示 + 标记该文件 + 保持禁用。
   uppy.on('file-added', async (file) => {
     uppy?.setFileMeta(file.id, { objectKey: makeObjectKey(file) })
+
+    // 默认置灰：文件已加入但查重结果未返回，禁止点击上传
+    checkingFileId = file.id
+    checking.value = true
+    refreshBlocked()
 
     try {
       const res = await checkFileName(file.name)
@@ -484,12 +610,18 @@ onMounted(() => {
         ElMessage.error(`同一部门已存在同名文件「${file.name}」，请勿重复上传`)
         if (!duplicateIds.value.includes(file.id)) {
           duplicateIds.value = [...duplicateIds.value, file.id]
-          refreshBlocked()
         }
       }
     } catch (e) {
-      // 查重接口异常时保守处理：不阻断上传，仅 console 输出，避免后端抖动导致无法上传
+      // 查重接口异常时保守处理：解禁上传，仅 console 输出，避免后端抖动导致无法上传
       console.error('[checkfilename] 查重失败:', e?.message || e)
+    } finally {
+      // 仅当前文件才解禁；单文件替换时旧文件的延迟结果不得解禁新文件
+      if (checkingFileId === file.id) {
+        checking.value = false
+        checkingFileId = null
+        refreshBlocked()
+      }
     }
   })
 
@@ -532,6 +664,13 @@ onMounted(() => {
     },
   })
 
+  // 点击“上传”开始：先预插入记录（部门/项目/文件名），存 Promise 供成功/失败时定稿。
+  // 用 upload 事件而非 onBeforeUpload，因为后者是同步的、无法 await 插入接口。
+  uppy.on('upload', (_uploadId, files) => {
+    const file = files?.[0]
+    if (file) void beginRecord(file)
+  })
+
   // 点 × 时 Uppy 内置的 abort() 已会发 AbortMultipartUpload 清理 MinIO 临时分片，
   // 这里只做 sendBeacon 兜底（不排队、不误报超时），并延迟刷新列表让它落地。
   uppy.on('file-removed', (file) => {
@@ -540,6 +679,11 @@ onMounted(() => {
       duplicateIds.value = duplicateIds.value.filter((id) => id !== file.id)
       refreshBlocked()
     }
+    // 上传中点 × 取消：走 file-removed，兜底删除预插入记录
+    // （finalizeRecord 有 recordFinalized 守卫，已成功的记录不会被重复删除；
+    //   关浏览器 isClosing 时自动跳过）
+    void finalizeRecord(false)
+
     const key = file?.meta?.objectKey || ''
     if (!key) return
     beaconCleanup(key)
@@ -558,31 +702,38 @@ onMounted(() => {
     // CompleteMultipart 已成功，Remove 会话登记，避免下次进页面误清理
     forgetSessionByKey(key)
 
-    // 上传成功 -> 生成下载链接 -> 写入 t_datalist
+    // 上传成功 -> 生成下载链接 -> updatedatalist 补齐剩余字段（预插入记录已在 upload 事件落地）
     saving.value = true
     try {
       const url = await makeDownloadUrl(key)
-      await insertDataList({
-        c_wenjianmingcheng: name,
+      await finalizeRecord(true, {
         c_wenjianquanlujing: fullPath,
-        c_fileLocationMinio: [{ name, url }],
-        ownerDepartment: props.ownerDepartment,
-        c_suoshuxiangmu: selectedProjectId.value,
-        createdBy: props.ownerUser || props.loginName || undefined,
+        // 后端 updatedatalist 不做序列化，直接把参数塞进 SQL；传数组会报
+        // "dict can not be used as parameter"，故这里传 JSON 字符串（getdatalist 侧 json.loads 读取）
+        c_fileLocationMinio: JSON.stringify([{ name, url }]),
         c_wenjiandaxiao: file?.size ? Number((file.size / 1024 / 1024).toFixed(2)) : undefined,
+        modifiedBy: props.ownerUser || props.loginName || undefined,
       })
       datalistRecords.value = [...datalistRecords.value, { name, url }]
-      console.log('[insertdatalist] 写入成功:', name, url)
+      console.log('[upload-success] 完成:', name, url)
     } catch (e) {
-      errorMsg.value = `上传成功，但生成链接/入库失败：${e?.message || e}`
-      console.error('[insertdatalist] 失败:', e?.message || e)
+      errorMsg.value = `上传成功，但生成链接/更新记录失败：${e?.message || e}`
+      console.error('[upload-success] 失败:', e?.message || e)
+      // 生成下载链接失败也算上传后处理失败，逻辑删除预插入记录
+      await finalizeRecord(false)
     } finally {
       saving.value = false
     }
   })
   uppy.on('upload-error', (file) => {
-    // 上传失败：Uppy 会保留 uploadId 供重试，这里不清除；若用户放弃并刷新，由 onMounted 清理
+    // 上传失败（含上传中点 × 取消触发的 abort）：逻辑删除预插入记录
+    // Uppy 会保留 uploadId 供重试，这里不清除；若用户放弃并刷新，由 onMounted 清理分片
     void file
+    void finalizeRecord(false)
+  })
+  // 用户点“取消全部上传”：逻辑删除预插入记录（关浏览器/组件销毁时 isClosing 会跳过）
+  uppy.on('cancel-all', () => {
+    void finalizeRecord(false)
   })
   uppy.on('error', (err) => {
     errorMsg.value = err?.message || String(err)
@@ -594,6 +745,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  // 组件销毁（含路由离开）：destroy() 内部会 emit cancel-all，先置标志避免误删记录，
+  // 按需求保留预插入记录为有效记录
+  isClosing = true
   window.removeEventListener('pagehide', onPageHide)
   uppy?.destroy()
   uppy = null
@@ -619,7 +773,6 @@ onBeforeUnmount(() => {
           :value="p.xiangmuliebiaoId"
         />
       </el-select>
-      <span v-if="!projectReady()" class="project-hint">选择项目后即可选择文件上传</span>
     </div>
 
     <el-alert
@@ -631,7 +784,7 @@ onBeforeUnmount(() => {
       class="result-alert"
     />
     <el-alert
-      v-if="uploadBlocked"
+      v-if="duplicateIds.length"
       title="列表中存在同一部门已存在的同名文件，请移除后再上传"
       type="error"
       show-icon
@@ -662,7 +815,7 @@ onBeforeUnmount(() => {
       </el-table>
     </div>
 
-    <div v-if="orphans.length" class="orphan-section">
+    <!-- <div v-if="orphans.length" class="orphan-section">
       <div class="orphan-head">
         <span class="orphan-title">临时分片（{{ orphans.length }}）</span>
         <el-button size="small" type="danger" plain :loading="aborting" @click="abortOrphans(orphans)">
@@ -684,7 +837,7 @@ onBeforeUnmount(() => {
           </template>
         </el-table-column>
       </el-table>
-    </div>
+    </div> -->
 
     <div class="uppy-wrap" :class="{ 'project-not-ready': !projectReady() }">
       <div ref="dashboardHost" class="uppy-host" :class="{ 'upload-blocked': uploadBlocked }"></div>
