@@ -232,27 +232,13 @@ async function checkFileName(name) {
   return data
 }
 
-// 复用 presign 生成 GET 下载链接（后端 presign_url 支持 method=GET）
-async function makeDownloadUrl(key) {
-  const res = await fetch(`${UPLOAD_API}/presign`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ method: 'GET', key }),
-  })
-  if (!(res.headers.get('content-type') || '').includes('application/json')) {
-    throw new Error('签名服务未返回 JSON，请确认后端已重启')
-  }
-  const data = await res.json()
-  if (data?.code !== 0 || !data?.data?.url) throw new Error(data?.message || '生成下载链接失败')
-  return data.data.url
-}
-
 /* ---- 三段式记录生命周期：预插入 -> 成功更新 / 失败(取消)逻辑删除 ----
  * 1) 点上传时 POST /insertdatalist 先建记录（部门+文件名+项目），拿到 datalistId；
  * 2) 上传成功后 POST /updatedatalist 补齐下载链接、路径、大小等剩余字段；
  * 3) 用户取消/上传失败 POST /deletedatalist 逻辑删除(isDeleted=1)；
  * 4) 关浏览器/刷新不处理：预插入记录即为有效记录。
- * update/delete 按 部门+项目+文件名 三元组定位，故预插入必须用同一组值。
+ * update/delete 优先用 insert 返回的 datalistId 精确定位；
+ * datalistId 缺失时才 fallback 到 部门+项目+文件名 三元组。
  */
 // 预插入：返回 data.data（含 datalistId）
 async function insertDataList(payload) {
@@ -373,7 +359,8 @@ function unlockProjectIfIdle() {
 
 /* ---- 预插入记录的生命周期状态（单文件，用一条即可）---- */
 let pendingInsert = null // 预插入 Promise，upload 事件发起，upload-success 时 await
-let pendingKey = '' // 预插入记录的三元组标识（部门/项目/文件名），供 update/delete 定位
+let pendingId = '' // 预插入返回的 datalistId，update/delete 优先用它精确定位
+let pendingKey = '' // 三元组标识（部门/项目/文件名），仅作 datalistId 缺失时的 fallback
 let recordFinalized = false // 本次记录是否已定稿（update 或 delete 过），防止重复删除
 let isClosing = false // 组件销毁/关浏览器标志：此时 cancel-all 不删记录（算有效记录）
 
@@ -396,14 +383,14 @@ function beginRecord(file) {
     ...pendingKey,
     createdBy: props.ownerUser || props.loginName || undefined,
     c_dangqianzhuangtai: 1,
-    // 预插入阶段不写假数据：路径留空、下载链接留空、大小 0，
-    // 上传成功后由 updatedatalist 补真实值（避免上传过程中示例数据造成混乱）
+    // 预插入阶段不写假数据：路径留空、下载链接留空；
+    // 上传成功后由 updatedatalist 补路径并生成签名。文件大小/时长由其它程序提供，这里一律不写。
     c_wenjianquanlujing: '',
     c_fileLocationMinio: '',
-    c_wenjiandaxiao: 0,
   })
     .then((data) => {
-      console.log('[insertdatalist] 预插入成功 datalistId:', data?.datalistId, pendingKey)
+      pendingId = data?.datalistId || ''
+      console.log('[insertdatalist] 预插入成功 datalistId:', pendingId, pendingKey)
       return data
     })
     .catch((e) => {
@@ -427,23 +414,28 @@ async function finalizeRecord(success, extraFields = {}) {
   }
   recordFinalized = true // 先占位，防 cancel-all 与 upload-error 重复触发
   const key = { ...pendingKey }
+  let result = null
   try {
-    // 等预插入落地，确保 update/delete 时记录已存在
+    // 等预插入落地，确保 update/delete 时记录已存在，且 pendingId 已赋值
     await pendingInsert
+    // 优先用 datalistId 精确定位；缺失时 fallback 到三元组（兼容旧后端/插入失败场景）
+    const locator = pendingId ? { datalistId: pendingId } : key
     if (success) {
-      const res = await updateDataList({ ...key, ...extraFields })
-      console.log('[updatedatalist] 补齐成功 affected:', res?.affected, key)
+      result = await updateDataList({ ...locator, ...extraFields })
+      console.log('[updatedatalist] 补齐成功 affected:', result?.affected, locator)
     } else {
-      const res = await deleteDataList(key)
-      console.log('[deletedatalist] 失败/取消已逻辑删除 affected:', res?.affected, key)
+      const res = await deleteDataList(locator)
+      console.log('[deletedatalist] 失败/取消已逻辑删除 affected:', res?.affected, locator)
     }
   } catch (e) {
     console.error(`[record] ${success ? '更新' : '删除'}记录失败:`, e?.message || e)
     if (success) errorMsg.value = `上传成功，但更新记录失败：${e?.message || e}`
   } finally {
+    pendingId = ''
     pendingKey = ''
     pendingInsert = null
   }
+  return result
 }
 
 const orphans = ref([])
@@ -725,22 +717,19 @@ onMounted(() => {
     // CompleteMultipart 已成功，Remove 会话登记，避免下次进页面误清理
     forgetSessionByKey(key)
 
-    // 上传成功 -> 生成下载链接 -> updatedatalist 补齐剩余字段（预插入记录已在 upload 事件落地）
+    // 上传成功 -> updatedatalist 补齐剩余字段（预插入记录已在 upload 事件落地）。
+    // 下载签名由后端按 c_wenjianquanlujing 生成，前端不再调 presign，也不写文件大小。
     saving.value = true
     try {
-      const url = await makeDownloadUrl(key)
-      await finalizeRecord(true, {
+      const res = await finalizeRecord(true, {
         c_wenjianquanlujing: fullPath,
-        // 后端 updatedatalist 不做序列化，直接把参数塞进 SQL；传数组会报
-        // "dict can not be used as parameter"，故这里传 JSON 字符串（getdatalist 侧 json.loads 读取）
-        c_fileLocationMinio: JSON.stringify([{ name, url }]),
-        c_wenjiandaxiao: file?.size ? Number((file.size / 1024 / 1024).toFixed(2)) : undefined,
         modifiedBy: props.ownerUser || props.loginName || undefined,
       })
+      const url = res?.downloadUrl || ''
       datalistRecords.value = [...datalistRecords.value, { name, url }]
       console.log('[upload-success] 完成:', name, url)
     } catch (e) {
-      errorMsg.value = `上传成功，但生成链接/更新记录失败：${e?.message || e}`
+      errorMsg.value = `上传成功，但更新记录失败：${e?.message || e}`
       console.error('[upload-success] 失败:', e?.message || e)
       // 生成下载链接失败也算上传后处理失败，逻辑删除预插入记录
       await finalizeRecord(false)
@@ -831,7 +820,7 @@ onBeforeUnmount(() => {
       class="result-alert"
     />
 
-    <div v-if="datalistRecords.length" class="record-section">
+    <!-- <div v-if="datalistRecords.length" class="record-section">
       <div class="orphan-head">
         <span class="orphan-title">已入库文件（{{ datalistRecords.length }}）</span>
         <span v-if="saving" class="saving-tip">正在写入…</span>
@@ -844,7 +833,7 @@ onBeforeUnmount(() => {
           </template>
         </el-table-column>
       </el-table>
-    </div>
+    </div> -->
 
     <!-- <div v-if="orphans.length" class="orphan-section">
       <div class="orphan-head">
