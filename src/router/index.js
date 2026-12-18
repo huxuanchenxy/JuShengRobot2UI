@@ -24,6 +24,18 @@ const routes = [{
     name: 'collect',
     component: () =>
         import('../views/configs/Collect.vue')
+},
+{
+    path: '/robot',
+    name: 'robot',
+    component: () =>
+        import('../views/configs/Robot.vue')
+},
+{
+    path: '/dict',
+    name: 'dict',
+    component: () =>
+        import('../views/configs/Dict.vue')
 }
 ]
 const router = createRouter({
