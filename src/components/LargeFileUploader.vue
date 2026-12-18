@@ -303,11 +303,21 @@ async function loadProjects() {
   }
 }
 
-// 查重状态：文件一加入就禁用上传，查重通过（不重复）才解禁；有重复文件持续禁用
-const duplicateIds = ref([]) // 命中查重的 file.id 列表
+// 上传模式：'file' 单文件 | 'folder' 整个文件夹（保留目录结构、按文件夹名查重/建一条记录）
+const uploadMode = ref('file')
+// 文件夹模式：本次批次已按文件夹名查过重（整批只查一次）；模式切换/清空时重置
+let checkedFolderName = ''
+// 文件夹模式：命中重复时整批都禁止上传（不逐个文件标记）
+const folderDuplicate = ref(false)
+// 文件夹模式：命中重复后的持久提示（清空重复文件后仍显示，避免用户误以为能上传）
+const folderDuplicateMsg = ref('')
+// 文件夹模式：整批文件加入完成后闭锁，之后不再接受新增（一个文件夹=一条记录=一次上传）；
+// 清空文件/切换模式时解锁，允许重新选择。响应式以驱动模板隐藏“添加更多”按钮。
+const folderBatchClosed = ref(false)
+const duplicateIds = ref([]) // 命中查重的 file.id 列表（单文件模式）
 const checking = ref(false) // 正在查重中（结果未返回）
-const uploadBlocked = ref(false) // 上传按钮最终禁用状态 = 查重中 || 有重复文件
-let checkingFileId = null // 当前查重对应的 file.id（单文件替换时避免旧结果误解禁新文件）
+const uploadBlocked = ref(false) // 上传按钮最终禁用状态 = 查重中 || 有重复文件/文件夹
+let checkingFileId = null // 当前查重对应的 token（单文件替换时避免旧结果误解禁新文件）
 const datalistRecords = ref([])
 const saving = ref(false)
 
@@ -315,32 +325,110 @@ const saving = ref(false)
 const projectReady = () => Boolean(selectedProjectId.value)
 
 function refreshBlocked() {
-  uploadBlocked.value = checking.value || duplicateIds.value.length > 0
+  uploadBlocked.value = checking.value || duplicateIds.value.length > 0 || folderDuplicate.value || !!folderDuplicateMsg.value
+}
+
+/**
+ * 切换上传模式（单文件 / 文件夹）：
+ * - 清空当前已选文件与查重/记录状态，避免两种模式的状态串味
+ * - 动态切换 Uppy 的 maxNumberOfFiles（文件模式 1，文件夹模式放开）
+ * - 同步 Dashboard 提示文案
+ */
+function onModeChange() {
+  checkedFolderName = ''
+  folderDuplicate.value = false
+  folderDuplicateMsg.value = ''
+  folderBatchClosed.value = false
+  duplicateIds.value = []
+  checking.value = false
+  checkingFileId = null
+  refreshBlocked()
+  uppy?.cancelAll?.()
+  // cancelAll 会触发 cancel-all/finalizeRecord(false)：若本次还没有预插入记录则无害；
+  // 清空后统一释放项目锁，用户可重新选项目
+  projectLocked.value = false
+
+  if (!uppy) return
+  const isFolder = uploadMode.value === 'folder'
+  const dashboard = uppy.getPlugin('Dashboard')
+  if (dashboard) {
+    dashboard.setOptions({
+      // 关键：必须同步切换原生选择器类型，否则「选择文件夹」按钮不会出现，
+      // 用户点到的仍是普通文件选择器，选不了文件夹。
+      fileManagerSelectionType: isFolder ? 'folders' : 'files',
+      note: isFolder
+        ? '选择整个文件夹上传（保留子目录结构），按文件夹名查重；支持 2G+ 大文件'
+        : '单次仅上传 1 个文件，支持 2G+ 大文件：自动分片、进度显示、暂停/续传',
+    })
+  }
+  // 放在 dashboard.setOptions 之后：uppy.setOptions 内部会 setState(undefined)
+  // 触发所有插件重绘（Uppy 源码如此），此刻 Dashboard 已持有新的
+  // fileManagerSelectionType，「选择文件夹」按钮才会立即刷新出来。
+  uppy.setOptions({ restrictions: { maxNumberOfFiles: isFolder ? null : 1 } })
+}
+
+/**
+ * 取本次上传用于「查重 + 记录名」的名字。
+ * - 单文件模式：文件名（file.name）
+ * - 文件夹模式：文件夹名（相对路径第一段，如 zw0825），整批文件共用
+ */
+function recordNameOf(file) {
+  if (uploadMode.value === 'folder') {
+    const rel = file?.meta?.relativePath || file?.relativePath || file?.webkitRelativePath || ''
+    const first = String(rel).replace(/\\/g, '/').split('/').filter(Boolean)[0]
+    if (first) return first
+  }
+  return file?.name || ''
 }
 
 /**
  * 对指定文件执行查重并统一维护禁用状态。
- * 查重口径为 部门+项目+文件名，项目取当前 selectedProjectId。
+ * 查重口径为 部门+文件名（不区分项目）。
+ * - 单文件模式：按 file.name 查，命中则标记该文件
+ * - 文件夹模式：整批按文件夹名查一次，命中则把本批所有文件都标记为重复
  */
 async function runDuplicateCheck(file) {
   if (!file?.id) return
-  checkingFileId = file.id
+  const name = recordNameOf(file) // 文件夹模式 = 文件夹名
+  if (!name) return
+  const token = uploadMode.value === 'folder' ? `folder:${name}` : file.id
+  checkingFileId = token
   checking.value = true
   refreshBlocked()
   try {
-    const res = await checkFileName(file.name)
-    if (res?.code === -1001 && checkingFileId === file.id) {
-      ElMessage.error(`同一部门已存在同名文件「${file.name}」，请勿重复上传`)
-      if (!duplicateIds.value.includes(file.id)) {
-        duplicateIds.value = [...duplicateIds.value, file.id]
+    const res = await checkFileName(name)
+    if (res?.code === -1001 && checkingFileId === token) {
+      if (uploadMode.value === 'folder') {
+        // 浏览器原生的“将 N 个文件上传到此网站”确认框无法拦截，只能在文件真正加入后撤销：
+        // 整批清空这批重复文件 + 释放项目锁 + 留下持久提示，避免列表里留着文件让人误以为能上传。
+        folderDuplicate.value = true
+        folderDuplicateMsg.value = `同一部门已存在同名文件夹「${name}」，已取消本次选择，不能重复上传`
+        refreshBlocked()
+        uppy?.cancelAll?.()
+      } else {
+        ElMessage.error(`同一部门已存在同名文件「${name}」，请勿重复上传`)
+        if (!duplicateIds.value.includes(file.id)) {
+          duplicateIds.value = [...duplicateIds.value, file.id]
+        }
+        refreshBlocked()
       }
+    } else if (checkingFileId === token) {
+      // 本批次查重通过：清掉上一批遗留的重复标记/持久提示，避免换文件夹后仍被锁住
+      folderDuplicate.value = false
+      folderDuplicateMsg.value = ''
+      refreshBlocked()
     }
   } catch (e) {
     // 查重接口异常时保守处理：解禁上传，仅 console 输出，避免后端抖动导致无法上传
     console.error('[checkfilename] 查重失败:', e?.message || e)
+    if (checkingFileId === token) {
+      folderDuplicate.value = false
+      folderDuplicateMsg.value = ''
+      refreshBlocked()
+    }
   } finally {
-    // 仅当前文件才解禁；单文件替换时旧文件的延迟结果不得解禁新文件
-    if (checkingFileId === file.id) {
+    // 仅当前批次才解禁；单文件替换时旧文件的延迟结果不得解禁新文件
+    if (checkingFileId === token) {
       checking.value = false
       checkingFileId = null
       refreshBlocked()
@@ -365,13 +453,13 @@ let recordFinalized = false // 本次记录是否已定稿（update 或 delete �
 let isClosing = false // 组件销毁/关浏览器标志：此时 cancel-all 不删记录（算有效记录）
 
 /**
- * 上传开始时预插入记录（只填部门/项目名/文件名）。
+ * 上传开始时预插入一条记录（只填部门/项目名/文件名）。
  * onBeforeUpload 同步无法 await，故放到 upload 事件里发起，并把 Promise 存起来，
  * 让后续 upload-success 能 await 到插入完成（取到 datalistId）后再更新。
- * 注：file.name 即用户所选原始文件名；"项目名"按后端契约写入 c_suoshuxiangmu。
+ * @param name 记录名：单文件模式=文件名；文件夹模式=文件夹名（整批共用一个名字）
  */
-function beginRecord(file) {
-  const name = file?.name || ''
+function beginRecord(name) {
+  name = name || ''
   if (!name) return Promise.resolve(null)
   pendingKey = {
     ownerDepartment: props.ownerDepartment,
@@ -516,11 +604,22 @@ async function cleanupLeftoverSessions() {
   }
 }
 
-/** 生成对象 key：<部门id>/<原始文件名>；桶名由后端 presign 决定，最终落在 桶/部门id/文件名 */
+/**
+ * 生成对象 key；桶名由后端 presign 决定。
+ * - 单文件模式：<部门id>/<文件名>
+ * - 文件夹模式：<部门id>/<相对路径>（相对路径含文件夹名与子目录，完整保留目录结构）
+ *   例：部门id/zw0825/data/chunk-000/episode_000000.parquet
+ */
 function makeObjectKey(file) {
-  const name = file.name.replace(/\\/g, '/').split('/').pop() || file.name
   const dep = String(props.ownerDepartment ?? '').trim()
-  return dep ? `${dep}/${name}` : name
+  let key
+  if (uploadMode.value === 'folder') {
+    const rel = file?.meta?.relativePath || file?.relativePath || file?.webkitRelativePath || ''
+    key = String(rel).replace(/\\/g, '/').replace(/^\/+/, '') || file.name
+  } else {
+    key = file.name.replace(/\\/g, '/').split('/').pop() || file.name
+  }
+  return dep ? `${dep}/${key}` : key
 }
 
 /** 列出未完成的分片上传（ListObjectsV2 看不到，必须走 ListMultipartUploads） */
@@ -600,6 +699,17 @@ onMounted(() => {
     allowMultipleUploadBatches: false,
     restrictions: { maxNumberOfFiles: 1 },
     locale: UPLOCALE,
+    // 文件夹模式闭锁后拒绝新增文件（含“添加更多”、拖拽、再次选文件夹等所有入口）。
+    // 返回 false 是 RestrictionError 且 isUserFacing=false，不会弹 Uppy 自带提示。
+    // 注意：同一批选文件夹会一次性加入多个文件，闭锁发生在 files-added（整批完成后），
+    // 所以只会拦住后续批次，不会误伤本批内的文件。
+    onBeforeFileAdded: (file) => {
+      if (uploadMode.value === 'folder' && folderBatchClosed.value) {
+        ElMessage.warning('一个文件夹为一批，已选的文件不可追加；如需更换请先清空列表')
+        return false
+      }
+      return true
+    },
     // 硬兜底：上传启动前拦截
     onBeforeUpload: () => {
       if (!projectReady()) {
@@ -610,8 +720,10 @@ onMounted(() => {
         ElMessage.warning('文件校验中，请稍候')
         return false
       }
-      if (duplicateIds.value.length) {
-        ElMessage.error('请先移除同名重复文件后再上传')
+      if (duplicateIds.value.length || folderDuplicate.value || folderDuplicateMsg.value) {
+        ElMessage.error(uploadMode.value === 'folder'
+          ? '同一部门已存在同名文件夹，请勿重复上传'
+          : '请先移除同名重复文件后再上传')
         return false
       }
       return true
@@ -623,6 +735,9 @@ onMounted(() => {
     inline: true,
     hideProgressDetails: false,
     proudlyDisplayPoweredByUppy: false,
+    // Uppy 6：'files' 走普通文件选择器；'folders' 给隐藏 input 加 webkitdirectory，
+    // 并显示「选择文件夹」按钮。切到「整个文件夹」模式时由 onModeChange 动态切换。
+    fileManagerSelectionType: 'files',
     note: '单次仅上传 1 个文件，支持 2G+ 大文件：自动分片、进度显示、暂停/续传',
   })
 
@@ -633,9 +748,27 @@ onMounted(() => {
   uppy.on('file-added', (file) => {
     projectLocked.value = true
     uppy?.setFileMeta(file.id, { objectKey: makeObjectKey(file) })
-    // 单文件替换：清掉旧文件遗留的重复标记，按当前文件+当前项目重查
+
+    if (uploadMode.value === 'folder') {
+      // 文件夹模式：多个文件属于同一个文件夹，只按文件夹名查重一次
+      const folder = recordNameOf(file)
+      if (!folder || checkedFolderName === folder) return
+      checkedFolderName = folder
+      folderDuplicate.value = false
+      folderDuplicateMsg.value = '' // 新一批重新查重，先撤掉上一批的持久提示
+      void runDuplicateCheck(file)
+      return
+    }
+
+    // 单文件模式：清掉旧文件遗留的重复标记，按当前文件+当前项目重查
     duplicateIds.value = duplicateIds.value.filter((id) => id !== file.id)
     void runDuplicateCheck(file)
+  })
+
+  // 整批文件全部加入后闭锁（files-added 每批只触发一次，晚于所有 file-added）。
+  // 之后“添加更多/拖拽/再选文件夹”新增的文件会在 onBeforeFileAdded 被拒。
+  uppy.on('files-added', () => {
+    if (uploadMode.value === 'folder') folderBatchClosed.value = true
   })
 
   uppy.use(AwsS3, {
@@ -677,11 +810,11 @@ onMounted(() => {
     },
   })
 
-  // 点击“上传”开始：先预插入记录（部门/项目/文件名），存 Promise 供成功/失败时定稿。
+  // 点击“上传”开始：先预插入记录（部门/项目/记录名），存 Promise 供成功/失败时定稿。
   // 用 upload 事件而非 onBeforeUpload，因为后者是同步的、无法 await 插入接口。
   uppy.on('upload', (_uploadId, files) => {
     const file = files?.[0]
-    if (file) void beginRecord(file)
+    if (file) void beginRecord(recordNameOf(file))
   })
 
   // 点 × 时 Uppy 内置的 abort() 已会发 AbortMultipartUpload 清理 MinIO 临时分片，
@@ -690,6 +823,13 @@ onMounted(() => {
     // 被移除的若是重复文件，检查是否还剩余重复项，没有则恢复上传按钮
     if (file?.id && duplicateIds.value.includes(file.id)) {
       duplicateIds.value = duplicateIds.value.filter((id) => id !== file.id)
+      refreshBlocked()
+    }
+    // 文件夹模式：整批清空时重置查重状态并解锁，允许重新选择
+    if (uploadMode.value === 'folder' && !uppy?.getFiles?.().length) {
+      checkedFolderName = ''
+      folderDuplicate.value = false
+      folderBatchClosed.value = false
       refreshBlocked()
     }
     // 文件被移除（含点 × 取消、上传失败后移除）：无文件则释放项目下拉框
@@ -707,17 +847,24 @@ onMounted(() => {
   })
 
   uppy.on('upload-success', async (file) => {
-    // 用 file-added 时记录的 key（<部门id>/<文件名>），而非 Uppy 回调里的原始文件名
+    // 用 file-added 时记录的 key（<部门id>/<文件名> 或 <部门id>/<文件夹>/<相对路径>），
+    // 而非 Uppy 回调里的原始文件名。
     const key = file?.meta?.objectKey || file?.name || ''
-    const name = file?.name || key.split('/').pop() || ''
-    // 完整落地路径：桶/部门id/原始文件名
-    const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${key}`
+    const isFolder = uploadMode.value === 'folder'
+    const name = isFolder ? recordNameOf(file) : (file?.name || key.split('/').pop() || '')
+    const dep = String(props.ownerDepartment ?? '').trim()
+    // 完整落地路径：
+    // - 单文件：桶/部门id/文件名（指向具体对象，后端可生成下载签名）
+    // - 文件夹：桶/部门id/文件夹名/（指向目录前缀，整批共用一个路径，后端跳过单文件签名）
+    const folderKey = isFolder ? `${dep ? `${dep}/` : ''}${name}/` : key
+    const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${folderKey}`
     lastResult.value = fullPath
     errorMsg.value = ''
     // CompleteMultipart 已成功，Remove 会话登记，避免下次进页面误清理
     forgetSessionByKey(key)
 
     // 上传成功 -> updatedatalist 补齐剩余字段（预插入记录已在 upload 事件落地）。
+    // 文件夹模式下本事件会按文件触发多次，finalizeRecord 有 recordFinalized 守卫，只定稿一次。
     // 下载签名由后端按 c_wenjianquanlujing 生成，前端不再调 presign，也不写文件大小。
     saving.value = true
     try {
@@ -726,8 +873,10 @@ onMounted(() => {
         modifiedBy: props.ownerUser || props.loginName || undefined,
       })
       const url = res?.downloadUrl || ''
-      datalistRecords.value = [...datalistRecords.value, { name, url }]
-      console.log('[upload-success] 完成:', name, url)
+      // 文件夹模式只登记一条（文件夹名），避免每个文件都加一行
+      const already = datalistRecords.value.some((r) => r.name === name)
+      if (!already) datalistRecords.value = [...datalistRecords.value, { name, url }]
+      console.log('[upload-success] 完成:', name, isFolder ? '(文件夹)' : url)
     } catch (e) {
       errorMsg.value = `上传成功，但更新记录失败：${e?.message || e}`
       console.error('[upload-success] 失败:', e?.message || e)
@@ -753,6 +902,7 @@ onMounted(() => {
   uppy.on('cancel-all', () => {
     void finalizeRecord(false)
     projectLocked.value = false
+    folderBatchClosed.value = false // 清空后可重新选一批
   })
   uppy.on('error', (err) => {
     errorMsg.value = err?.message || String(err)
@@ -776,6 +926,11 @@ onBeforeUnmount(() => {
 <template>
   <div class="large-uploader">
     <div class="project-bar">
+      <span class="project-label">上传方式</span>
+      <el-radio-group v-model="uploadMode" :disabled="projectLocked" @change="onModeChange">
+        <el-radio-button value="file">单个文件</el-radio-button>
+        <el-radio-button value="folder">整个文件夹</el-radio-button>
+      </el-radio-group>
       <span class="project-label">所属项目 <span class="required">*</span></span>
       <el-select
         v-model="selectedProjectId"
@@ -806,6 +961,14 @@ onBeforeUnmount(() => {
     <el-alert
       v-if="duplicateIds.length"
       title="列表中存在同一部门下已存在的同名文件，请移除后再上传"
+      type="error"
+      show-icon
+      :closable="false"
+      class="result-alert"
+    />
+    <el-alert
+      v-if="folderDuplicateMsg"
+      :title="folderDuplicateMsg"
       type="error"
       show-icon
       :closable="false"
@@ -860,7 +1023,11 @@ onBeforeUnmount(() => {
     </div> -->
 
     <div class="uppy-wrap" :class="{ 'project-not-ready': !projectReady() }">
-      <div ref="dashboardHost" class="uppy-host" :class="{ 'upload-blocked': uploadBlocked }"></div>
+      <div
+        ref="dashboardHost"
+        class="uppy-host"
+        :class="{ 'upload-blocked': uploadBlocked, 'folder-locked': uploadMode === 'folder' && folderBatchClosed }"
+      ></div>
       <div v-if="!projectReady()" class="uppy-mask">
         <span>请先选择所属项目，再选择文件上传</span>
       </div>
@@ -964,5 +1131,11 @@ onBeforeUnmount(() => {
   opacity: 0.5;
   pointer-events: none;
   cursor: not-allowed;
+}
+
+/* 文件夹模式选完一批后：隐藏顶栏“添加更多”按钮及拖拽提示，杜绝继续添加 */
+.uppy-host.folder-locked :deep(.uppy-DashboardContent-addMore),
+.uppy-host.folder-locked :deep(.uppy-Dashboard-AddFiles) {
+  display: none !important;
 }
 </style>
