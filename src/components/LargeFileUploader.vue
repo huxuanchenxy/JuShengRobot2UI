@@ -210,13 +210,15 @@ async function fetchProjectsByDept() {
   return data.data || []
 }
 
-// 查重：同部门 + 同名 + 未删除 => code=-1001；否则 code=0
+// 查重：同部门 + 同项目 + 同名 + 未删除 => code=-1001；否则 code=0
+// 项目取当前选中的 selectedProjectId，须与预插入写入的 c_suoshuxiangmu 完全一致
 async function checkFileName(name) {
   const res = await fetch(`${UPLOAD_API}/checkfilename`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       ownerDepartment: props.ownerDepartment,
+      c_suoshuxiangmu: selectedProjectId.value,
       c_wenjianmingcheng: name,
     }),
   })
@@ -328,6 +330,45 @@ const projectReady = () => Boolean(selectedProjectId.value)
 
 function refreshBlocked() {
   uploadBlocked.value = checking.value || duplicateIds.value.length > 0
+}
+
+/**
+ * 对指定文件执行查重并统一维护禁用状态。
+ * 查重口径为 部门+项目+文件名，项目取当前 selectedProjectId。
+ */
+async function runDuplicateCheck(file) {
+  if (!file?.id) return
+  checkingFileId = file.id
+  checking.value = true
+  refreshBlocked()
+  try {
+    const res = await checkFileName(file.name)
+    if (res?.code === -1001 && checkingFileId === file.id) {
+      ElMessage.error(`同一部门已存在同名文件「${file.name}」，请勿重复上传`)
+      if (!duplicateIds.value.includes(file.id)) {
+        duplicateIds.value = [...duplicateIds.value, file.id]
+      }
+    }
+  } catch (e) {
+    // 查重接口异常时保守处理：解禁上传，仅 console 输出，避免后端抖动导致无法上传
+    console.error('[checkfilename] 查重失败:', e?.message || e)
+  } finally {
+    // 仅当前文件才解禁；单文件替换时旧文件的延迟结果不得解禁新文件
+    if (checkingFileId === file.id) {
+      checking.value = false
+      checkingFileId = null
+      refreshBlocked()
+    }
+  }
+}
+
+// 项目锁定：文件加入(开始查重)起锁定下拉框，直到本次上传事务结束才释放。
+// 查重与预插入都读 selectedProjectId，锁定可保证二者用的是同一个项目。
+const projectLocked = ref(false)
+function unlockProjectIfIdle() {
+  // 仅当 Uppy 已无文件时释放：文件替换时 file-removed 先于 file-added，
+  // 避免旧文件移除误释放、导致新文件查重期间可切项目。
+  if (!uppy?.getFiles?.().length) projectLocked.value = false
 }
 
 /* ---- 预插入记录的生命周期状态（单文件，用一条即可）---- */
@@ -595,34 +636,14 @@ onMounted(() => {
 
   // 文件加入时：确定 object key 并写入 meta，然后调用查重接口。
   // 文件一加入就禁用上传按钮（checking），查重通过（不重复）才解禁；
-  // 同部门同名（未删除）=> code=-1001：提示 + 标记该文件 + 保持禁用。
-  uppy.on('file-added', async (file) => {
+  // 同部门同项目同名（未删除）=> code=-1001：提示 + 标记该文件 + 保持禁用。
+  // 同时锁定所属项目下拉框：查重、预插入、更新/删除全程用同一个项目。
+  uppy.on('file-added', (file) => {
+    projectLocked.value = true
     uppy?.setFileMeta(file.id, { objectKey: makeObjectKey(file) })
-
-    // 默认置灰：文件已加入但查重结果未返回，禁止点击上传
-    checkingFileId = file.id
-    checking.value = true
-    refreshBlocked()
-
-    try {
-      const res = await checkFileName(file.name)
-      if (res?.code === -1001) {
-        ElMessage.error(`同一部门已存在同名文件「${file.name}」，请勿重复上传`)
-        if (!duplicateIds.value.includes(file.id)) {
-          duplicateIds.value = [...duplicateIds.value, file.id]
-        }
-      }
-    } catch (e) {
-      // 查重接口异常时保守处理：解禁上传，仅 console 输出，避免后端抖动导致无法上传
-      console.error('[checkfilename] 查重失败:', e?.message || e)
-    } finally {
-      // 仅当前文件才解禁；单文件替换时旧文件的延迟结果不得解禁新文件
-      if (checkingFileId === file.id) {
-        checking.value = false
-        checkingFileId = null
-        refreshBlocked()
-      }
-    }
+    // 单文件替换：清掉旧文件遗留的重复标记，按当前文件+当前项目重查
+    duplicateIds.value = duplicateIds.value.filter((id) => id !== file.id)
+    void runDuplicateCheck(file)
   })
 
   uppy.use(AwsS3, {
@@ -679,6 +700,8 @@ onMounted(() => {
       duplicateIds.value = duplicateIds.value.filter((id) => id !== file.id)
       refreshBlocked()
     }
+    // 文件被移除（含点 × 取消、上传失败后移除）：无文件则释放项目下拉框
+    unlockProjectIfIdle()
     // 上传中点 × 取消：走 file-removed，兜底删除预插入记录
     // （finalizeRecord 有 recordFinalized 守卫，已成功的记录不会被重复删除；
     //   关浏览器 isClosing 时自动跳过）
@@ -723,6 +746,10 @@ onMounted(() => {
       await finalizeRecord(false)
     } finally {
       saving.value = false
+      // 事务结束（成功或后处理失败）→ 释放项目下拉框。
+      // 注意：成功后文件仍留在 Uppy 列表（complete），不能用 unlockProjectIfIdle，
+      // 否则列表非空会一直锁住；这里事务已结束，直接释放。
+      projectLocked.value = false
     }
   })
   uppy.on('upload-error', (file) => {
@@ -730,10 +757,13 @@ onMounted(() => {
     // Uppy 会保留 uploadId 供重试，这里不清除；若用户放弃并刷新，由 onMounted 清理分片
     void file
     void finalizeRecord(false)
+    // 失败：文件仍在列表中供重试，但事务已结束，释放项目下拉框
+    projectLocked.value = false
   })
   // 用户点“取消全部上传”：逻辑删除预插入记录（关浏览器/组件销毁时 isClosing 会跳过）
   uppy.on('cancel-all', () => {
     void finalizeRecord(false)
+    projectLocked.value = false
   })
   uppy.on('error', (err) => {
     errorMsg.value = err?.message || String(err)
@@ -762,6 +792,7 @@ onBeforeUnmount(() => {
         v-model="selectedProjectId"
         placeholder="请先选择所属项目"
         :loading="loadingProjects"
+        :disabled="projectLocked"
         clearable
         filterable
         style="width: 320px"
@@ -785,7 +816,7 @@ onBeforeUnmount(() => {
     />
     <el-alert
       v-if="duplicateIds.length"
-      title="列表中存在同一部门已存在的同名文件，请移除后再上传"
+      title="列表中存在同一部门下已存在的同名文件，请移除后再上传"
       type="error"
       show-icon
       :closable="false"
