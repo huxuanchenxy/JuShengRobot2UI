@@ -20,6 +20,12 @@ const routes = [{
         import('../views/Upload.vue')
 },
 {
+    path: '/export',
+    name: 'export',
+    component: () =>
+        import('../views/Export.vue')
+},
+{
     path: '/collect',
     name: 'collect',
     component: () =>
