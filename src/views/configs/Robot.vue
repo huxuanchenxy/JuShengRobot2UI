@@ -263,6 +263,161 @@ async function remove(row) {
   }
 }
 
+// ---------- 批量：复制 / 导出 / 导入 / 删除 ----------
+const selectedRows = ref([])
+function onSelectionChange(rows) { selectedRows.value = rows || [] }
+
+function selectedIds() {
+  return selectedRows.value.map(r => r.id)
+}
+
+async function removeSelected() {
+  const ids = selectedIds()
+  if (!ids.length) { ElMessage.warning('请先选择要删除的机器人'); return }
+  try {
+    await ElMessageBox.confirm(
+      `确认删除选中的 ${ids.length} 个机器人及其所有导出规则？`, '提示',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+  } catch { return }
+  try {
+    const res = await robotApi.removeBatch(ids)
+    if (res?.code === 0) {
+      ElMessage.success(res.message || '删除成功')
+      // 若当前编辑的机器人被删除，关闭抽屉
+      if (drawerVisible.value && ids.includes(editingId.value)) drawerVisible.value = false
+      selectedRows.value = []
+      await loadList()
+    } else {
+      ElMessage.error(res?.message || '删除失败')
+    }
+  } catch (e) {
+    ElMessage.error('删除失败：' + (e?.message || e))
+  }
+}
+
+async function copySelected() {
+  const ids = selectedIds()
+  if (!ids.length) { ElMessage.warning('请先选择要复制的机器人'); return }
+  try {
+    const res = await robotApi.copy({
+      ids,
+      userId: userId.value || '',
+      departmentId: departmentId.value || ''
+    })
+    if (res?.code === 0) {
+      ElMessage.success(res.message || '复制成功')
+      await loadList()
+    } else {
+      ElMessage.error(res?.message || '复制失败')
+    }
+  } catch (e) {
+    ElMessage.error('复制失败：' + (e?.message || e))
+  }
+}
+
+async function exportSelected() {
+  const ids = selectedIds()
+  if (!ids.length) { ElMessage.warning('请先选择要导出的机器人'); return }
+  try {
+    const res = await robotApi.exportData(ids)
+    if (res?.code !== 0) { ElMessage.error(res?.message || '导出失败'); return }
+    const text = JSON.stringify(res.data, null, 2)
+    const blob = new Blob([text], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    a.download = `robots_${ts}.json`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+    ElMessage.success(`已导出 ${(res.data?.robots || []).length} 条`)
+  } catch (e) {
+    ElMessage.error('导出失败：' + (e?.message || e))
+  }
+}
+
+// ---------- 导入：上传 JSON 文件 ----------
+const importVisible = ref(false)
+const importFileList = ref([])   // el-upload 展示用（仅保留一个文件）
+const importJsonText = ref('')   // 读取到的文件内容，提交时发给后端
+const importLoading = ref(false)
+
+function openImport() {
+  importFileList.value = []
+  importJsonText.value = ''
+  importVisible.value = true
+}
+
+// 选中文件后：本地读文本并做基础格式校验；字段级严格校验由后端 /robot/import 完成
+function onImportFileChange(file, fileList) {
+  importFileList.value = fileList.slice(-1)
+  const raw = file.raw || file
+  const fileName = (file.name || (raw && raw.name) || '').toLowerCase()
+  if (!fileName.endsWith('.json')) {
+    ElMessage.error('请选择 .json 文件')
+    importFileList.value = []
+    importJsonText.value = ''
+    return
+  }
+  if (raw && raw.size > 10 * 1024 * 1024) {
+    ElMessage.error('JSON 文件不能超过 10MB')
+    importFileList.value = []
+    importJsonText.value = ''
+    return
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    const text = String(reader.result || '')
+    try {
+      const obj = JSON.parse(text)
+      const robots = Array.isArray(obj) ? obj : obj?.robots
+      if (!Array.isArray(robots) || robots.length === 0) {
+        throw new Error('缺少 robots 数组或数组为空')
+      }
+      importJsonText.value = text
+    } catch (e) {
+      ElMessage.error('JSON 文件校验失败：' + (e?.message || e))
+      importFileList.value = []
+      importJsonText.value = ''
+    }
+  }
+  reader.onerror = () => {
+    ElMessage.error('读取 JSON 文件失败')
+    importFileList.value = []
+    importJsonText.value = ''
+  }
+  reader.readAsText(raw, 'utf-8')
+}
+
+function onImportFileRemove() { importJsonText.value = '' }
+function onImportExceed() { ElMessage.warning('只能选择一个 JSON 文件，请先移除已选文件') }
+
+async function submitImport() {
+  if (!importJsonText.value) { ElMessage.warning('请先选择要导入的 JSON 文件'); return }
+  importLoading.value = true
+  try {
+    const res = await robotApi.importData({
+      json: importJsonText.value,
+      userId: userId.value || '',
+      departmentId: departmentId.value || ''
+    })
+    if (res?.code === 0) {
+      ElMessage.success(res.message || '导入成功')
+      importVisible.value = false
+      await loadList()
+    } else {
+      ElMessage.error(res?.message || '导入失败')
+    }
+  } catch (e) {
+    ElMessage.error('导入失败：' + (e?.message || e))
+  } finally {
+    importLoading.value = false
+  }
+}
+
 // ---------- 从表（一对多） ----------
 const streamLoading = ref(false)
 const streamList = ref([])
@@ -423,10 +578,17 @@ onMounted(() => {
             <el-option v-for="d in modelDict" :key="d.id" :label="d.label_zh" :value="d.id" />
           </el-select>
         </div>
-        <el-button type="primary" @click="openAdd">新增机器人</el-button>
+        <div class="toolbar-right">
+          <el-button type="danger" plain @click="removeSelected">批量删除</el-button>
+          <el-button @click="copySelected">复制</el-button>
+          <el-button @click="exportSelected">导出</el-button>
+          <el-button @click="openImport">导入</el-button>
+          <el-button type="primary" @click="openAdd">新增机器人</el-button>
+        </div>
       </div>
 
-      <el-table :data="pagedData" v-loading="loading" border stripe size="small" row-key="id">
+      <el-table :data="pagedData" v-loading="loading" border stripe size="small" row-key="id" @selection-change="onSelectionChange">
+        <el-table-column type="selection" width="46" align="center" />
         <el-table-column prop="name" label="机器人名称" min-width="160" show-overflow-tooltip />
         <el-table-column label="机器人图片" width="100" align="center">
           <template #default="{ row }">
@@ -441,6 +603,7 @@ onMounted(() => {
         <el-table-column label="图像尺寸(像素)" min-width="150" align="center">
           <template #default="{ row }">{{ row.imageWidth }} × {{ row.imageHeight }}</template>
         </el-table-column>
+        <el-table-column prop="createdOn" label="创建时间" min-width="165" align="center" />
         <el-table-column label="操作" width="140" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="openEdit(row)">编辑</el-button>
@@ -571,6 +734,49 @@ onMounted(() => {
         </div>
       </transition>
     </Teleport>
+
+    <!-- 导入：上传由「导出」生成的 JSON 文件 -->
+    <el-dialog
+      v-model="importVisible"
+      title="导入机器人（JSON 文件）"
+      width="560px"
+      append-to-body
+      destroy-on-close
+    >
+      <el-alert
+        title="上传由「导出」生成的 .json 文件（属性名为页面中文标签，可直接再次导入）；将按导出格式校验字段，名称重复时自动加 _copy 后缀。"
+        type="info"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 12px"
+      />
+      <el-upload
+        class="import-uploader"
+        drag
+        :auto-upload="false"
+        :limit="1"
+        accept=".json,application/json"
+        :file-list="importFileList"
+        :on-change="onImportFileChange"
+        :on-remove="onImportFileRemove"
+        :on-exceed="onImportExceed"
+      >
+        <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <polyline points="14 2 14 8 20 8" />
+          <line x1="12" y1="18" x2="12" y2="12" />
+          <polyline points="9 15 12 12 15 15" />
+        </svg>
+        <div class="el-upload__text">将 JSON 文件拖到此处，或<em>点击选择文件</em></div>
+        <template #tip>
+          <div class="el-upload__tip">仅支持 .json 文件，字段需与「导出」生成的文件一致</div>
+        </template>
+      </el-upload>
+      <template #footer>
+        <el-button @click="importVisible = false">取消</el-button>
+        <el-button type="primary" :loading="importLoading" :disabled="!importJsonText" @click="submitImport">导入</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -579,6 +785,7 @@ onMounted(() => {
 /* 工具栏：无边框，替代原 card header，避免顶部边框与表格边框重叠 */
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .toolbar-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 :deep(.el-card__body) { padding: 10px 12px; }
 .pagination-wrap { display: flex; justify-content: flex-end; margin-top: 12px; }
 .drawer-actions { display: flex; justify-content: flex-end; padding: 4px 0 12px; }
@@ -628,4 +835,9 @@ onMounted(() => {
 .image-preview-tip { color: #fff; font-size: 13px; margin-top: 14px; opacity: .85; }
 .img-fade-enter-active, .img-fade-leave-active { transition: opacity .18s; }
 .img-fade-enter-from, .img-fade-leave-to { opacity: 0; }
+/* 导入弹窗：append-to-body 挂在 body 下，用专属 class 精确限定 */
+.import-uploader .el-upload { width: 100%; }
+.import-uploader .el-upload-dragger { width: 100%; padding: 20px 12px; color: #a8b2c1; }
+.import-uploader .el-upload-dragger .el-upload__text em { color: #409eff; font-style: normal; }
+.import-uploader .el-upload__tip { margin-top: 8px; }
 </style>

@@ -12,8 +12,14 @@ export default {
     add: (params) => axios.post(`${baseUrl}/robot/add`, params).then(res => res),
     update: (params) => axios.post(`${baseUrl}/robot/update`, params).then(res => res),
     remove: (id) => axios.post(`${baseUrl}/robot/delete`, { id }).then(res => res),
+    removeBatch: (ids) => axios.post(`${baseUrl}/robot/delete-batch`, { ids }).then(res => res),
     // 名称查重：scope=robot(全局) / stream(同一机器人下)，id 用于编辑排除自身
     checkName: (params) => axios.post(`${baseUrl}/robot/check-name`, params).then(res => res),
+
+    // 复制 / 导出 / 导入（含主从表）
+    copy: (params) => axios.post(`${baseUrl}/robot/copy`, params).then(res => res),
+    exportData: (ids) => axios.post(`${baseUrl}/robot/export`, { ids }).then(res => res),
+    importData: (params) => axios.post(`${baseUrl}/robot/import`, params).then(res => res),
 
     // 从表：按主表业务 id 查询 / 增删改
     getStreams: (guanliId) => axios.get(`${baseUrl}/robot/streams`, {

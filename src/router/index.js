@@ -20,6 +20,12 @@ const routes = [{
         import('../views/Upload.vue')
 },
 {
+    path: '/export',
+    name: 'export',
+    component: () =>
+        import('../views/Export.vue')
+},
+{
     path: '/collect',
     name: 'collect',
     component: () =>
@@ -36,6 +42,12 @@ const routes = [{
     name: 'dict',
     component: () =>
         import('../views/configs/Dict.vue')
+},
+{
+    path: '/taskaction',
+    name: 'taskaction',
+    component: () =>
+        import('../views/configs/TaskAction.vue')
 }
 ]
 const router = createRouter({
