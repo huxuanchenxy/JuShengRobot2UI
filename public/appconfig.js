@@ -1,6 +1,6 @@
 const staticConfig = {
     //baseUrl: 'http://10.89.34.70:5800'
-    baseUrl: 'http://10.89.34.254:5000',
+    baseUrl: 'http://localhost:5000',
 
     // ---------- 大文件上传（分片直传 MinIO）----------
     // 上传基址统一复用上面的 baseUrl（需后端开 CORS），不再单独配置

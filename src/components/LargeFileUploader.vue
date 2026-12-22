@@ -310,6 +310,8 @@ async function loadProjects() {
  *   accept 可选，对应选择器 accept 与 Uppy allowedFileTypes；为空表示不限类型（如 LeRobot 文件夹）
  * 入口与模式的映射：LeRobot -> folder，其余 4 个 -> file。
  */
+// typeCode 对应 t_datalist.c_wenjianleixing：1-MCAP 2-HDF5 3-BAG 4-LeRobot 5-图片
+// （后端 datalist_repo._build_params 与 alter_datalist_add_wenjianleixing.sql 同约定）
 const UPLOAD_ENTRANCES = [
   {
     key: 'mcap',
@@ -318,6 +320,7 @@ const UPLOAD_ENTRANCES = [
     mode: 'file',
     accept: '.mcap',
     tag: 'MC',
+    typeCode: 1,
   },
   {
     key: 'hdf5',
@@ -326,6 +329,7 @@ const UPLOAD_ENTRANCES = [
     mode: 'file',
     accept: '.hdf5,.hdf,.h5',
     tag: 'H5',
+    typeCode: 2,
   },
   {
     key: 'bag',
@@ -334,6 +338,7 @@ const UPLOAD_ENTRANCES = [
     mode: 'file',
     accept: '.bag',
     tag: 'ROS',
+    typeCode: 3,
   },
   {
     key: 'lerobot',
@@ -342,6 +347,7 @@ const UPLOAD_ENTRANCES = [
     mode: 'folder',
     accept: '',
     tag: 'LER',
+    typeCode: 4,
   },
   {
     key: 'image',
@@ -350,6 +356,7 @@ const UPLOAD_ENTRANCES = [
     mode: 'file',
     accept: '.jpg,.jpeg,.png,.bmp,.webp,.tif,.tiff',
     tag: 'IMG',
+    typeCode: 5,
   },
 ]
 const DEFAULT_ENTRANCE = 'mcap'
@@ -546,6 +553,9 @@ function beginRecord(name) {
     ...pendingKey,
     createdBy: props.ownerUser || props.loginName || undefined,
     c_dangqianzhuangtai: 1,
+    // 文件类型码随当前上传入口落地到 t_datalist.c_wenjianleixing
+    // （1-MCAP 2-HDF5 3-BAG 4-LeRobot 5-图片；LeRobot 入口=4）
+    c_wenjianleixing: entrance.value.typeCode,
     // 预插入阶段不写假数据：路径留空、下载链接留空；
     // 上传成功后由 updatedatalist 补路径并生成签名。文件大小/时长由其它程序提供，这里一律不写。
     c_wenjianquanlujing: '',
