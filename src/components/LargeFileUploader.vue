@@ -15,7 +15,7 @@
  * 说明：本组件由 biaozhu 项目 LargeFileUploader.vue 迁移而来，已去除 TS 类型标注以适配当前 JS 工程；
  * 配置项由原 .env 改为统一读取 public/appconfig.js 的 staticConfig。
  */
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Uppy from '@uppy/core'
 import Dashboard from '@uppy/dashboard'
@@ -303,8 +303,71 @@ async function loadProjects() {
   }
 }
 
-// 上传模式：'file' 单文件 | 'folder' 整个文件夹（保留目录结构、按文件夹名查重/建一条记录）
-const uploadMode = ref('file')
+/**
+ * 上传入口：界面给 5 个入口，底层仍只有 2 种模式。
+ *   mode  'file'   单文件：一次选 1 个文件，按文件名查重/建一条记录
+ *         'folder' 整个文件夹：选一个文件夹（保留目录结构），按文件夹名查重/建一条记录
+ *   accept 可选，对应选择器 accept 与 Uppy allowedFileTypes；为空表示不限类型（如 LeRobot 文件夹）
+ * 入口与模式的映射：LeRobot -> folder，其余 4 个 -> file。
+ */
+const UPLOAD_ENTRANCES = [
+  {
+    key: 'mcap',
+    label: 'MCAP 文件',
+    desc: '机器人多模态数据的推荐格式',
+    mode: 'file',
+    accept: '.mcap',
+    tag: 'MC',
+  },
+  {
+    key: 'hdf5',
+    label: 'HDF5 文件',
+    desc: '存储大容量科学数据的格式',
+    mode: 'file',
+    accept: '.hdf5,.hdf,.h5',
+    tag: 'H5',
+  },
+  {
+    key: 'bag',
+    label: 'BAG 文件',
+    desc: 'ROS 机器人数据的标准格式',
+    mode: 'file',
+    accept: '.bag',
+    tag: 'ROS',
+  },
+  {
+    key: 'lerobot',
+    label: 'LeRobot 文件夹',
+    desc: '最主流的机器人学习数据集格式',
+    mode: 'folder',
+    accept: '',
+    tag: 'LER',
+  },
+  {
+    key: 'image',
+    label: '图片文件',
+    desc: '支持标注静态图片中的物体',
+    mode: 'file',
+    accept: '.jpg,.jpeg,.png,.bmp,.webp,.tif,.tiff',
+    tag: 'IMG',
+  },
+]
+const DEFAULT_ENTRANCE = 'mcap'
+
+// 当前入口 key + 入口对象：入口决定底层模式（file/folder）、选择器类型与扩展名过滤
+const entranceKey = ref(DEFAULT_ENTRANCE)
+const entrance = computed(() => UPLOAD_ENTRANCES.find((e) => e.key === entranceKey.value) || UPLOAD_ENTRANCES[0])
+// 上传模式：由当前入口派生（LeRobot 文件夹 -> folder，其余 -> file）
+const uploadMode = computed(() => entrance.value.mode)
+// Dashboard 提示文案：随入口切换（文件入口带上允许的扩展名，文件夹入口说明按文件夹名查重）
+const noteText = computed(() => {
+  const e = entrance.value
+  if (e.mode === 'folder') {
+    return `${e.label}：选择整个文件夹上传（保留子目录结构），按文件夹名查重；支持 2G+ 大文件`
+  }
+  const types = e.accept ? `（支持 ${e.accept.replace(/\./g, '').split(',').join('/')}）` : ''
+  return `${e.label}${types}：单次仅上传 1 个文件，支持 2G+ 大文件，自动分片、进度显示、暂停/续传`
+})
 // 文件夹模式：本次批次已按文件夹名查过重（整批只查一次）；模式切换/清空时重置
 let checkedFolderName = ''
 // 文件夹模式：命中重复时整批都禁止上传（不逐个文件标记）
@@ -328,13 +391,21 @@ function refreshBlocked() {
   uploadBlocked.value = checking.value || duplicateIds.value.length > 0 || folderDuplicate.value || !!folderDuplicateMsg.value
 }
 
+// 点击入口卡片：同入口不重复处理（避免误清空已选文件），换入口才重置 Uppy 选项与批次状态
+function selectEntrance(key) {
+  if (projectLocked.value || key === entranceKey.value) return
+  entranceKey.value = key
+  onEntranceChange()
+}
+
 /**
- * 切换上传模式（单文件 / 文件夹）：
- * - 清空当前已选文件与查重/记录状态，避免两种模式的状态串味
- * - 动态切换 Uppy 的 maxNumberOfFiles（文件模式 1，文件夹模式放开）
- * - 同步 Dashboard 提示文案
+ * 切换上传入口：
+ * - 入口变了就清空已选文件与查重/记录状态，避免不同入口的状态串味
+ * - 动态切换 Uppy 的 fileManagerSelectionType（files/folders）、allowedFileTypes（扩展名过滤）
+ *   与 maxNumberOfFiles（文件入口 1，文件夹入口放开），并同步 Dashboard 提示文案
+ * - 同为单文件入口之间切换（如 MCAP -> BAG）也走这里：清空后按新类型重新选，语义最清晰
  */
-function onModeChange() {
+function onEntranceChange() {
   checkedFolderName = ''
   folderDuplicate.value = false
   folderDuplicateMsg.value = ''
@@ -356,15 +427,19 @@ function onModeChange() {
       // 关键：必须同步切换原生选择器类型，否则「选择文件夹」按钮不会出现，
       // 用户点到的仍是普通文件选择器，选不了文件夹。
       fileManagerSelectionType: isFolder ? 'folders' : 'files',
-      note: isFolder
-        ? '选择整个文件夹上传（保留子目录结构），按文件夹名查重；支持 2G+ 大文件'
-        : '单次仅上传 1 个文件，支持 2G+ 大文件：自动分片、进度显示、暂停/续传',
+      note: noteText.value,
     })
   }
   // 放在 dashboard.setOptions 之后：uppy.setOptions 内部会 setState(undefined)
   // 触发所有插件重绘（Uppy 源码如此），此刻 Dashboard 已持有新的
   // fileManagerSelectionType，「选择文件夹」按钮才会立即刷新出来。
-  uppy.setOptions({ restrictions: { maxNumberOfFiles: isFolder ? null : 1 } })
+  // allowedFileTypes 为空时置 null，否则 Restricter 会对每个文件做扩展名校验。
+  uppy.setOptions({
+    restrictions: {
+      maxNumberOfFiles: isFolder ? null : 1,
+      allowedFileTypes: entrance.value.accept ? entrance.value.accept.split(',') : null,
+    },
+  })
 }
 
 /**
@@ -697,7 +772,11 @@ onMounted(() => {
     autoProceed: false,
     // 限定同时只能有 1 个文件：再选会替换掉旧文件；上传后也不可再追加第二批
     allowMultipleUploadBatches: false,
-    restrictions: { maxNumberOfFiles: 1 },
+    // 初始入口（MCAP）是单文件模式；allowedFileTypes 按入口给出，切入口时由 onEntranceChange 同步
+    restrictions: {
+      maxNumberOfFiles: 1,
+      allowedFileTypes: entrance.value.accept ? entrance.value.accept.split(',') : null,
+    },
     locale: UPLOCALE,
     // 文件夹模式闭锁后拒绝新增文件（含“添加更多”、拖拽、再次选文件夹等所有入口）。
     // 返回 false 是 RestrictionError 且 isUserFacing=false，不会弹 Uppy 自带提示。
@@ -736,9 +815,9 @@ onMounted(() => {
     hideProgressDetails: false,
     proudlyDisplayPoweredByUppy: false,
     // Uppy 6：'files' 走普通文件选择器；'folders' 给隐藏 input 加 webkitdirectory，
-    // 并显示「选择文件夹」按钮。切到「整个文件夹」模式时由 onModeChange 动态切换。
+    // 并显示「选择文件夹」按钮。选到 LeRobot 文件夹入口时由 onEntranceChange 动态切换。
     fileManagerSelectionType: 'files',
-    note: '单次仅上传 1 个文件，支持 2G+ 大文件：自动分片、进度显示、暂停/续传',
+    note: noteText.value,
   })
 
   // 文件加入时：确定 object key 并写入 meta，然后调用查重接口。
@@ -925,21 +1004,33 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="large-uploader">
+    <div class="entrance-grid">
+      <button
+        v-for="e in UPLOAD_ENTRANCES"
+        :key="e.key"
+        type="button"
+        class="entrance-card"
+        :class="[`tone-${e.key}`, { active: entranceKey === e.key, locked: projectLocked }]"
+        :disabled="projectLocked"
+        @click="selectEntrance(e.key)"
+      >
+        <span class="entrance-tag">{{ e.tag }}</span>
+        <span class="entrance-title">{{ e.label }}</span>
+        <span class="entrance-desc">{{ e.desc }}</span>
+        <span class="entrance-mode">{{ e.mode === 'folder' ? '整个文件夹' : '单个文件' }}</span>
+      </button>
+    </div>
+
     <div class="project-bar">
-      <span class="project-label">上传方式</span>
-      <el-radio-group v-model="uploadMode" :disabled="projectLocked" @change="onModeChange">
-        <el-radio-button value="file">单个文件</el-radio-button>
-        <el-radio-button value="folder">整个文件夹</el-radio-button>
-      </el-radio-group>
       <span class="project-label">所属项目 <span class="required">*</span></span>
       <el-select
         v-model="selectedProjectId"
+        class="project-select"
         placeholder="请先选择所属项目"
         :loading="loadingProjects"
         :disabled="projectLocked"
         clearable
         filterable
-        style="width: 320px"
       >
         <el-option
           v-for="p in projects"
@@ -948,6 +1039,7 @@ onBeforeUnmount(() => {
           :value="p.xiangmuliebiaoId"
         />
       </el-select>
+      <span class="project-hint">{{ noteText }}</span>
     </div>
 
     <el-alert
@@ -1073,6 +1165,84 @@ onBeforeUnmount(() => {
   color: var(--el-color-primary);
 }
 
+/* 入口卡片：一行 5 个，窄屏自动换行；选中态用主色描边 + 浅色底，右上角格式角标区分类型 */
+.entrance-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.entrance-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 14px 12px;
+  text-align: left;
+  font-family: inherit;
+  background: var(--el-bg-color, #fff);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: border-color 0.2s, box-shadow 0.2s, background-color 0.2s;
+}
+
+.entrance-card:hover:not(.locked) {
+  border-color: var(--el-color-primary-light-5);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+.entrance-card.active {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  box-shadow: 0 0 0 1px var(--el-color-primary) inset;
+}
+
+.entrance-card.locked {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.entrance-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.entrance-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+}
+
+.entrance-mode {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--el-text-color-placeholder);
+}
+
+/* 右上角格式角标 */
+.entrance-tag {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  border-radius: 4px;
+  color: #fff;
+  background: var(--el-color-info);
+}
+
+.tone-mcap .entrance-tag { background: #2f7cf6; }
+.tone-hdf5 .entrance-tag { background: #2fa96f; }
+.tone-bag .entrance-tag { background: #d99b28; }
+.tone-lerobot .entrance-tag { background: #7d5cf6; }
+.tone-image .entrance-tag { background: #2aa8b8; }
+
 .project-bar {
   display: flex;
   align-items: center;
@@ -1097,12 +1267,26 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-secondary);
 }
 
+.project-select {
+  width: 260px;
+  max-width: 100%;
+}
+
 .uppy-wrap {
   position: relative;
 }
 
 .uppy-host {
-  min-height: 320px;
+  min-height: 240px;
+}
+
+/* Uppy Dashboard 内联模式自带固定 750×550 的内联宽高，小屏笔记本上会横向/纵向溢出，
+   这里改成铺满容器宽度 + 按视口高度缩放（下限 240、上限 520，避免大屏上过度空旷）；
+   宽度变化后 Uppy 自身的 ResizeObserver 会重新测量并自动切换 uppy-size--md / mobile 布局。 */
+.uppy-host :deep(.uppy-Dashboard-inner) {
+  width: 100% !important;
+  max-width: 100%;
+  height: clamp(240px, 48vh, 520px) !important;
 }
 
 /* 未选所属项目：彻底隐藏底层 Uppy 上传区（DOM 保留供挂载、高度占位不变，
