@@ -36,6 +36,12 @@ const routes = [{
     name: 'dict',
     component: () =>
         import('../views/configs/Dict.vue')
+},
+{
+    path: '/taskaction',
+    name: 'taskaction',
+    component: () =>
+        import('../views/configs/TaskAction.vue')
 }
 ]
 const router = createRouter({
