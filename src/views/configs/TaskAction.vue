@@ -1,8 +1,8 @@
 <script setup>
 /**
- * 任务动作管理页（t_renwudongzuonew）。
- * 采集动作 / 操作物体 / 操作目标 三个下拉均来自数据字典 t_shujuzidian 对应类型。
- * 采集动作中文名是含 {A} / {B} 占位符的模板：
+ * 采集动作管理页（t_renwudongzuonew）。
+ * 采集动作模版 / 操作物体 / 操作目标 三个下拉均来自数据字典 t_shujuzidian 对应类型。
+ * 采集动作模版中文名是含 {A} / {B} 占位符的模板：
  *   {A} -> 操作物体选中值，{B} -> 操作目标选中值。
  * 含 {A} 才显示操作物体下拉，含 {B} 才显示操作目标下拉。
  * 操作描述由模板占位符补全后自动生成，用户可在其后追加补充信息。
@@ -27,14 +27,15 @@ function toArray(data) {
   }
   return []
 }
+// 字典 code（c_paixuhao / sort_order）-> 显示名；业务字段存的是 c_paixuhao 而非字典 autoId
 function labelOf(list, id) {
   if (id === null || id === undefined || id === '') return ''
-  const hit = list.find(x => String(x.id) === String(id))
+  const hit = list.find(x => String(x.sort_order) === String(id))
   return hit ? hit.label_zh : ''
 }
 
 // ---------- 字典 ----------
-const skillDict = ref([])   // 采集动作
+const skillDict = ref([])   // 采集动作模版
 const objectADict = ref([]) // 操作物体
 const objectBDict = ref([]) // 操作目标
 async function loadDicts() {
@@ -60,9 +61,9 @@ async function loadList() {
   try {
     const res = await taskActionApi.list()
     if (res?.code === 0) tableData.value = toArray(res.data)
-    else ElMessage.error(res?.message || '加载任务动作列表失败')
+    else ElMessage.error(res?.message || '加载采集动作列表失败')
   } catch (e) {
-    ElMessage.error('加载任务动作列表失败：' + (e?.message || e))
+    ElMessage.error('加载采集动作列表失败：' + (e?.message || e))
   } finally {
     loading.value = false
   }
@@ -91,7 +92,7 @@ const editingId = ref(null)
 const formRef = ref(null)
 const form = reactive({ skill: null, objecta: null, objectb: null, descriptions: '' })
 
-// 采集动作模板与占位符
+// 采集动作模版与占位符
 const template = computed(() => labelOf(skillDict.value, form.skill))
 const hasA = computed(() => template.value.includes('{A}'))
 const hasB = computed(() => template.value.includes('{B}'))
@@ -102,7 +103,7 @@ const autoDesc = computed(() =>
 )
 
 const rules = {
-  skill: [{ required: true, message: '请选择采集动作', trigger: 'change' }],
+  skill: [{ required: true, message: '请选择采集动作模版', trigger: 'change' }],
   objecta: [{ validator: (rule, value, cb) => hasA.value && !value ? cb(new Error('请选择操作物体')) : cb(), trigger: 'change' }],
   objectb: [{ validator: (rule, value, cb) => hasB.value && !value ? cb(new Error('请选择操作目标')) : cb(), trigger: 'change' }],
   descriptions: [{ required: true, message: '请填写操作描述', trigger: 'blur' }]
@@ -176,7 +177,7 @@ async function submit() {
 
 async function remove(row) {
   try {
-    await ElMessageBox.confirm(`确认删除该任务动作？`, '提示',
+    await ElMessageBox.confirm(`确认删除该采集动作？`, '提示',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
   } catch { return }
   try {
@@ -206,18 +207,18 @@ onMounted(() => {
         <div class="toolbar-left">
           <el-input
             v-model="searchKeyword"
-            placeholder="搜索采集动作 / 物体 / 目标 / 描述"
+            placeholder="搜索采集动作模版 / 物体 / 目标 / 描述"
             clearable
             style="width: 300px"
           />
         </div>
         <div class="toolbar-right">
-          <el-button type="primary" @click="openAdd">新增任务动作</el-button>
+          <el-button type="primary" @click="openAdd">新增采集动作</el-button>
         </div>
       </div>
 
       <el-table :data="pagedData" v-loading="loading" border stripe size="small" row-key="id">
-        <el-table-column prop="skillLabel" label="采集动作" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="skillLabel" label="采集动作模版" min-width="180" show-overflow-tooltip />
         <el-table-column label="操作物体" min-width="120" show-overflow-tooltip>
           <template #default="{ row }">{{ row.objectaLabel || '—' }}</template>
         </el-table-column>
@@ -233,7 +234,7 @@ onMounted(() => {
           </template>
         </el-table-column>
       </el-table>
-      <el-empty v-if="!loading && filteredData.length === 0" description="暂无任务动作数据" />
+      <el-empty v-if="!loading && filteredData.length === 0" description="暂无采集动作数据" />
       <div class="pagination-wrap">
         <el-pagination
           background
@@ -251,25 +252,25 @@ onMounted(() => {
     <!-- 新增 / 编辑弹窗 -->
     <el-dialog
       v-model="dialogVisible"
-      :title="editingId ? '编辑任务动作' : '新增任务动作'"
+      :title="editingId ? '编辑采集动作' : '新增采集动作'"
       width="640px"
       append-to-body
       destroy-on-close
     >
       <el-form ref="formRef" :model="form" :rules="rules" label-width="110px">
-        <el-form-item label="采集动作" prop="skill">
-          <el-select v-model="form.skill" placeholder="请选择采集动作" clearable filterable style="width: 100%" @change="onSkillChange">
-            <el-option v-for="d in skillDict" :key="d.id" :label="d.label_zh" :value="d.id" />
+        <el-form-item label="采集动作模版" prop="skill">
+          <el-select v-model="form.skill" placeholder="请选择采集动作模版" clearable filterable style="width: 100%" @change="onSkillChange">
+            <el-option v-for="d in skillDict" :key="d.sort_order" :label="d.label_zh" :value="d.sort_order" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="hasA" label="操作物体" prop="objecta">
           <el-select v-model="form.objecta" placeholder="请选择操作物体" clearable filterable style="width: 100%" @change="onObjectChange">
-            <el-option v-for="d in objectADict" :key="d.id" :label="d.label_zh" :value="d.id" />
+            <el-option v-for="d in objectADict" :key="d.sort_order" :label="d.label_zh" :value="d.sort_order" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="hasB" label="操作目标" prop="objectb">
           <el-select v-model="form.objectb" placeholder="请选择操作目标" clearable filterable style="width: 100%" @change="onObjectChange">
-            <el-option v-for="d in objectBDict" :key="d.id" :label="d.label_zh" :value="d.id" />
+            <el-option v-for="d in objectBDict" :key="d.sort_order" :label="d.label_zh" :value="d.sort_order" />
           </el-select>
         </el-form-item>
         <el-form-item label="操作描述" prop="descriptions">
@@ -277,7 +278,7 @@ onMounted(() => {
             v-model="form.descriptions"
             type="textarea"
             :rows="4"
-            placeholder="根据采集动作占位符自动生成，可在末尾追加补充信息"
+            placeholder="根据采集动作模版占位符自动生成，可在末尾追加补充信息"
           />
           <div class="desc-hint">模板占位符 {A}、{B} 将自动替换为所选的操作物体 / 操作目标；生成后可在末尾补充信息，重新选择下拉项会清空已补充的内容。</div>
         </el-form-item>

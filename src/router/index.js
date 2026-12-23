@@ -26,10 +26,10 @@ const routes = [{
         import('../views/Export.vue')
 },
 {
-    path: '/collect',
-    name: 'collect',
+    path: '/collectdemand',
+    name: 'collectdemand',
     component: () =>
-        import('../views/configs/Collect.vue')
+        import('../views/configs/CollectDemand.vue')
 },
 {
     path: '/robot',
@@ -48,6 +48,12 @@ const routes = [{
     name: 'taskaction',
     component: () =>
         import('../views/configs/TaskAction.vue')
+},
+{
+    path: '/project',
+    name: 'project',
+    component: () =>
+        import('../views/configs/Project.vue')
 }
 ]
 const router = createRouter({
