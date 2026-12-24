@@ -390,6 +390,9 @@ const uploadBlocked = ref(false) // 上传按钮最终禁用状态 = 查重中 |
 let checkingFileId = null // 当前查重对应的 token（单文件替换时避免旧结果误解禁新文件）
 const datalistRecords = ref([])
 const saving = ref(false)
+// 文件夹模式：整批上传完成、后端流式打包 zip 期间的可见状态（不在 Uppy 进度条内）
+const packing = ref(false)
+const packingName = ref('')
 
 // 是否已选所属项目（上传前置条件）
 const projectReady = () => Boolean(selectedProjectId.value)
@@ -941,20 +944,21 @@ onMounted(() => {
     const key = file?.meta?.objectKey || file?.name || ''
     const isFolder = uploadMode.value === 'folder'
     const name = isFolder ? recordNameOf(file) : (file?.name || key.split('/').pop() || '')
-    const dep = String(props.ownerDepartment ?? '').trim()
-    // 完整落地路径：
-    // - 单文件：桶/部门id/文件名（指向具体对象，后端可生成下载签名）
-    // - 文件夹：桶/部门id/文件夹名/（指向目录前缀，整批共用一个路径，后端跳过单文件签名）
-    const folderKey = isFolder ? `${dep ? `${dep}/` : ''}${name}/` : key
-    const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${folderKey}`
-    lastResult.value = fullPath
-    errorMsg.value = ''
     // CompleteMultipart 已成功，Remove 会话登记，避免下次进页面误清理
     forgetSessionByKey(key)
 
+    // 文件夹模式：本事件会按文件触发多次。这里只清会话登记，不立刻定稿——
+    // 后端打包 zip 会扫描 MinIO 目录，必须等整批文件全部上传完（complete 事件）再触发，
+    // 否则会把尚未传完的文件漏掉；打包提示与定稿统一放到 complete。
+    if (isFolder) return
+
+    // 完整落地路径：桶/部门id/文件名（指向具体对象，后端可生成下载签名）
+    const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${key}`
+    lastResult.value = fullPath
+    errorMsg.value = ''
+
     // 上传成功 -> updatedatalist 补齐剩余字段（预插入记录已在 upload 事件落地）。
-    // 文件夹模式下本事件会按文件触发多次，finalizeRecord 有 recordFinalized 守卫，只定稿一次。
-    // 下载签名由后端按 c_wenjianquanlujing 生成，前端不再调 presign，也不写文件大小。
+    // 下载链接由后端生成，前端不再调 presign，也不写文件大小。
     saving.value = true
     try {
       const res = await finalizeRecord(true, {
@@ -979,6 +983,52 @@ onMounted(() => {
       projectLocked.value = false
     }
   })
+  // 文件夹模式：整批文件全部上传完毕后才定稿，触发后端流式打包 <文件夹名>.zip
+  // 并回填标准 MinIO 预签名 URL 到 c_fileLocationMinio。
+  // Uppy 进度条只覆盖文件上传本身，打包耗时在 /updatedatalist 内，用 packing 状态单独提示。
+  uppy.on('complete', async () => {
+    if (uploadMode.value !== 'folder') return
+    const files = uppy.getFiles() || []
+    if (!files.length) return
+    const name = recordNameOf(files[0])
+    const dep = String(props.ownerDepartment ?? '').trim()
+    const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${dep ? `${dep}/` : ''}${name}/`
+    const failed = files.some((f) => f?.error || f?.progress?.uploadComplete === false)
+
+    saving.value = true
+    packing.value = true
+    packingName.value = name
+    try {
+      if (failed) {
+        // upload-error 已逻辑删除预插入记录，这里只兜底（finalizeRecord 有守卫，不重复删）
+        await finalizeRecord(false)
+        return
+      }
+      errorMsg.value = ''
+      const res = await finalizeRecord(true, {
+        c_wenjianquanlujing: fullPath,
+        modifiedBy: props.ownerUser || props.loginName || undefined,
+      })
+      lastResult.value = fullPath
+      const url = res?.downloadUrl || ''
+      // 整批文件夹只登记一条（文件夹名）
+      const already = datalistRecords.value.some((r) => r.name === name)
+      if (!already) datalistRecords.value = [...datalistRecords.value, { name, url }]
+      console.log('[upload-success] 完成:', name, '(文件夹)', url)
+    } catch (e) {
+      errorMsg.value = `上传成功，但打包/更新记录失败：${e?.message || e}`
+      console.error('[folder-zip] 失败:', e?.message || e)
+      await finalizeRecord(false)
+    } finally {
+      packing.value = false
+      packingName.value = ''
+      saving.value = false
+      // 事务结束（成功或后处理失败）→ 释放项目下拉框。
+      // 成功后文件仍留在 Uppy 列表（complete），不能用 unlockProjectIfIdle。
+      projectLocked.value = false
+    }
+  })
+
   uppy.on('upload-error', (file) => {
     // 上传失败（含上传中点 × 取消触发的 abort）：逻辑删除预插入记录
     // Uppy 会保留 uploadId 供重试，这里不清除；若用户放弃并刷新，由 onMounted 清理分片
@@ -1076,6 +1126,12 @@ onBeforeUnmount(() => {
       :closable="false"
       class="result-alert"
     />
+    <div v-if="packing" class="packing-tip">
+      <span class="packing-title">
+        「{{ packingName }}」文件上传完成，后台正在打包为 {{ packingName }}.zip 并生成下载链接，请稍候…
+      </span>
+      <el-progress :percentage="100" :indeterminate="true" :show-text="false" :stroke-width="6" />
+    </div>
     <el-alert
       v-if="lastResult"
       :title="`上传成功：${lastResult}`"
@@ -1172,6 +1228,22 @@ onBeforeUnmount(() => {
 
 .saving-tip {
   font-size: 12px;
+  color: var(--el-color-primary);
+}
+
+/* 文件夹打包阶段提示：Uppy 进度条已 100%，后端 /updatedatalist 仍在流式打包 zip */
+.packing-tip {
+  margin: 12px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--el-color-primary-light-7);
+  border-radius: 6px;
+  background: var(--el-color-primary-light-9);
+}
+
+.packing-title {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 13px;
   color: var(--el-color-primary);
 }
 
