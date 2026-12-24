@@ -390,9 +390,6 @@ const uploadBlocked = ref(false) // 上传按钮最终禁用状态 = 查重中 |
 let checkingFileId = null // 当前查重对应的 token（单文件替换时避免旧结果误解禁新文件）
 const datalistRecords = ref([])
 const saving = ref(false)
-// 文件夹模式：整批上传完成、后端流式打包 zip 期间的可见状态（不在 Uppy 进度条内）
-const packing = ref(false)
-const packingName = ref('')
 
 // 是否已选所属项目（上传前置条件）
 const projectReady = () => Boolean(selectedProjectId.value)
@@ -450,6 +447,10 @@ function onEntranceChange() {
       allowedFileTypes: entrance.value.accept ? entrance.value.accept.split(',') : null,
     },
   })
+  // 文件夹模式才挂后处理：让后端打包时间并入 Uppy 同一条状态栏进度条；
+  // 单文件模式卸载，避免无意义的 postprocessing 态闪现。
+  if (isFolder) uppy.addPostProcessor(runFolderPostProcess)
+  else uppy.removePostProcessor(runFolderPostProcess)
 }
 
 /**
@@ -612,6 +613,74 @@ async function finalizeRecord(success, extraFields = {}) {
     pendingInsert = null
   }
   return result
+}
+
+/**
+ * 文件夹模式的 Uppy postProcessor：整批文件全部上传完成之后、complete 事件之前执行。
+ * 把「后端流式打包 zip + 回填 c_fileLocationMinio」并入 Uppy 原有的状态栏进度条：
+ * Dashboard 会自动切到 is-postprocessing（同一条进度条继续显示橙色流动条纹 + 下方本函数的文案），
+ * 因此用户看到的是一条贯穿「上传 -> 打包」的连续进度条，无需额外提示块。
+ * 同时保证打包扫描 MinIO 目录时整批对象已全部就位，不会漏文件。
+ */
+async function runFolderPostProcess(fileIDs) {
+  const ids = Array.isArray(fileIDs) ? fileIDs : []
+  const first = uppy?.getFile?.(ids[0])
+  const name = recordNameOf(first)
+  const dep = String(props.ownerDepartment ?? '').trim()
+  const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${dep ? `${dep}/` : ''}${name}/`
+  const files = ids.map((id) => uppy?.getFile?.(id)).filter(Boolean)
+  const failed = files.some((f) => f?.error || f?.progress?.uploadComplete === false)
+
+  // 写入 postprocess 状态，Dashboard 状态栏立即进入后处理态并显示打包文案
+  for (const id of ids) {
+    const f = uppy?.getFile?.(id)
+    if (!f) continue
+    uppy.setFileState(id, {
+      progress: {
+        ...f.progress,
+        postprocess: {
+          mode: 'indeterminate',
+          message: `后台正在打包 ${name}.zip 并生成下载链接，请稍候…`,
+        },
+      },
+    })
+  }
+
+  saving.value = true
+  try {
+    if (failed) {
+      // upload-error 已逻辑删除预插入记录，这里只兜底（finalizeRecord 有守卫，不重复删）
+      await finalizeRecord(false)
+      return
+    }
+    errorMsg.value = ''
+    const res = await finalizeRecord(true, {
+      c_wenjianquanlujing: fullPath,
+      modifiedBy: props.ownerUser || props.loginName || undefined,
+    })
+    lastResult.value = fullPath
+    const url = res?.downloadUrl || ''
+    const already = datalistRecords.value.some((r) => r.name === name)
+    if (!already) datalistRecords.value = [...datalistRecords.value, { name, url }]
+    console.log('[upload-success] 完成:', name, '(文件夹)', url)
+  } catch (e) {
+    errorMsg.value = `上传成功，但打包/更新记录失败：${e?.message || e}`
+    console.error('[folder-zip] 失败:', e?.message || e)
+    await finalizeRecord(false)
+  } finally {
+    // 清除 postprocess 标记，让 Uppy 状态栏从 is-postprocessing 恢复为
+    // is-complete（绿色完成态）；否则 processingFiles 非空会一直停在打包中
+    for (const id of ids) {
+      const f = uppy?.getFile?.(id)
+      if (!f?.progress?.postprocess) continue
+      const { postprocess, ...rest } = f.progress
+      uppy.setFileState(id, { progress: rest })
+    }
+    saving.value = false
+    // 事务结束（成功或后处理失败）→ 释放项目下拉框。
+    // 成功后文件仍留在 Uppy 列表，不能用 unlockProjectIfIdle。
+    projectLocked.value = false
+  }
 }
 
 const orphans = ref([])
@@ -902,6 +971,8 @@ onMounted(() => {
     },
   })
 
+  if (uploadMode.value === 'folder') uppy.addPostProcessor(runFolderPostProcess)
+
   // 点击“上传”开始：先预插入记录（部门/项目/记录名），存 Promise 供成功/失败时定稿。
   // 用 upload 事件而非 onBeforeUpload，因为后者是同步的、无法 await 插入接口。
   uppy.on('upload', (_uploadId, files) => {
@@ -983,52 +1054,6 @@ onMounted(() => {
       projectLocked.value = false
     }
   })
-  // 文件夹模式：整批文件全部上传完毕后才定稿，触发后端流式打包 <文件夹名>.zip
-  // 并回填标准 MinIO 预签名 URL 到 c_fileLocationMinio。
-  // Uppy 进度条只覆盖文件上传本身，打包耗时在 /updatedatalist 内，用 packing 状态单独提示。
-  uppy.on('complete', async () => {
-    if (uploadMode.value !== 'folder') return
-    const files = uppy.getFiles() || []
-    if (!files.length) return
-    const name = recordNameOf(files[0])
-    const dep = String(props.ownerDepartment ?? '').trim()
-    const fullPath = `${uploadBucket ? `${uploadBucket}/` : ''}${dep ? `${dep}/` : ''}${name}/`
-    const failed = files.some((f) => f?.error || f?.progress?.uploadComplete === false)
-
-    saving.value = true
-    packing.value = true
-    packingName.value = name
-    try {
-      if (failed) {
-        // upload-error 已逻辑删除预插入记录，这里只兜底（finalizeRecord 有守卫，不重复删）
-        await finalizeRecord(false)
-        return
-      }
-      errorMsg.value = ''
-      const res = await finalizeRecord(true, {
-        c_wenjianquanlujing: fullPath,
-        modifiedBy: props.ownerUser || props.loginName || undefined,
-      })
-      lastResult.value = fullPath
-      const url = res?.downloadUrl || ''
-      // 整批文件夹只登记一条（文件夹名）
-      const already = datalistRecords.value.some((r) => r.name === name)
-      if (!already) datalistRecords.value = [...datalistRecords.value, { name, url }]
-      console.log('[upload-success] 完成:', name, '(文件夹)', url)
-    } catch (e) {
-      errorMsg.value = `上传成功，但打包/更新记录失败：${e?.message || e}`
-      console.error('[folder-zip] 失败:', e?.message || e)
-      await finalizeRecord(false)
-    } finally {
-      packing.value = false
-      packingName.value = ''
-      saving.value = false
-      // 事务结束（成功或后处理失败）→ 释放项目下拉框。
-      // 成功后文件仍留在 Uppy 列表（complete），不能用 unlockProjectIfIdle。
-      projectLocked.value = false
-    }
-  })
-
   uppy.on('upload-error', (file) => {
     // 上传失败（含上传中点 × 取消触发的 abort）：逻辑删除预插入记录
     // Uppy 会保留 uploadId 供重试，这里不清除；若用户放弃并刷新，由 onMounted 清理分片
@@ -1126,12 +1151,6 @@ onBeforeUnmount(() => {
       :closable="false"
       class="result-alert"
     />
-    <div v-if="packing" class="packing-tip">
-      <span class="packing-title">
-        「{{ packingName }}」文件上传完成，后台正在打包为 {{ packingName }}.zip 并生成下载链接，请稍候…
-      </span>
-      <el-progress :percentage="100" :indeterminate="true" :show-text="false" :stroke-width="6" />
-    </div>
     <el-alert
       v-if="lastResult"
       :title="`上传成功：${lastResult}`"
@@ -1228,22 +1247,6 @@ onBeforeUnmount(() => {
 
 .saving-tip {
   font-size: 12px;
-  color: var(--el-color-primary);
-}
-
-/* 文件夹打包阶段提示：Uppy 进度条已 100%，后端 /updatedatalist 仍在流式打包 zip */
-.packing-tip {
-  margin: 12px 0;
-  padding: 10px 14px;
-  border: 1px solid var(--el-color-primary-light-7);
-  border-radius: 6px;
-  background: var(--el-color-primary-light-9);
-}
-
-.packing-title {
-  display: block;
-  margin-bottom: 8px;
-  font-size: 13px;
   color: var(--el-color-primary);
 }
 
