@@ -28,10 +28,10 @@ function toArray(data) {
   }
   return []
 }
-// 字典 id -> 显示名（字典项中文名 label_zh 存的是选项名）
+// 字典 code（c_paixuhao / sort_order）-> 显示名；业务字段存的是 c_paixuhao 而非字典 autoId
 function labelOf(list, id) {
   if (id === null || id === undefined || id === '') return ''
-  const hit = list.find(x => String(x.id) === String(id))
+  const hit = list.find(x => String(x.sort_order) === String(id))
   return hit ? hit.label_zh : ''
 }
 
@@ -575,7 +575,7 @@ onMounted(() => {
             style="width: 220px"
           />
           <el-select v-model="filterModelId" placeholder="全部型号" clearable filterable style="width: 160px">
-            <el-option v-for="d in modelDict" :key="d.id" :label="d.label_zh" :value="d.id" />
+            <el-option v-for="d in modelDict" :key="d.sort_order" :label="d.label_zh" :value="d.sort_order" />
           </el-select>
         </div>
         <div class="toolbar-right">
@@ -652,7 +652,7 @@ onMounted(() => {
         </el-form-item>
         <el-form-item label="机器人型号">
           <el-select v-model="form.modelId" placeholder="请选择型号" clearable filterable style="width: 100%">
-            <el-option v-for="d in modelDict" :key="d.id" :label="d.label_zh" :value="d.id" />
+            <el-option v-for="d in modelDict" :key="d.sort_order" :label="d.label_zh" :value="d.sort_order" />
           </el-select>
         </el-form-item>
         <el-form-item label="采样频率(赫兹)">
@@ -710,7 +710,7 @@ onMounted(() => {
         </el-form-item>
         <el-form-item label="解码类型">
           <el-select v-model="streamForm.decodeType" placeholder="请选择解码类型" clearable filterable style="width: 100%" @change="onDecodeTypeChange">
-            <el-option v-for="d in decodeDict" :key="d.id" :label="d.label_zh" :value="d.id" />
+            <el-option v-for="d in decodeDict" :key="d.sort_order" :label="d.label_zh" :value="d.sort_order" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="checkboxOptions.length" label="导出字段">

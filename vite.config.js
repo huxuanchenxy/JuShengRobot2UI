@@ -11,6 +11,7 @@ export default defineConfig(({ mode, command }) => {
         server: {
             open: true,
             port: 8800,
+            host: '0.0.0.0',
 
         },
         resolve: {
